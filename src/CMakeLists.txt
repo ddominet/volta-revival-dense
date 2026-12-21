@@ -46,6 +46,24 @@ add_library(ninfer_artifact STATIC
 ninfer_internal_includes(ninfer_artifact)
 target_link_libraries(ninfer_artifact PUBLIC ninfer_core)
 
+# Muse-Glimmer-1.5-30B Volta (sm_70) breakthrough ops, vision tower, prefix cache, frontend & engine core.
+add_library(ninfer_muse_glimmer STATIC
+  ops/muse_glimmer/norms_and_rope.cu
+  ops/muse_glimmer/nvfp4_volta_linear.cu
+  ops/muse_glimmer/gqa16_attention.cu
+  ops/muse_glimmer/nope_fmm_volta.cu
+  ops/muse_glimmer/osf_mlp_volta.cu
+  ops/muse_glimmer/dflash2_volta.cu
+  ops/muse_glimmer/muse_vision_volta.cu
+  targets/muse_glimmer/muse_glimmer_engine.cpp
+  targets/muse_glimmer/muse_glimmer_frontend.cpp
+  targets/muse_glimmer/muse_glimmer_core.cpp)
+ninfer_internal_includes(ninfer_muse_glimmer)
+ninfer_cuda_archive(ninfer_muse_glimmer)
+target_link_libraries(ninfer_muse_glimmer
+  PUBLIC ninfer_core ninfer_artifact ninfer_text ninfer_media_decode CUDA::cudart CUDA::cublas
+  PRIVATE nvidia::cutlass::cutlass)
+
 # Warp-specialized SM120 NVFP4 kernels use setmaxnreg to transfer registers from producer
 # warpgroups to consumer warpgroups. Relocatable device code makes ptxas discard that contract, so
 # these self-contained kernels are intentionally compiled in a non-RDC archive and called through
@@ -453,6 +471,7 @@ target_link_libraries(ninfer_engine
     ninfer_artifact
     ninfer_core
     ninfer_ops
+    ninfer_muse_glimmer
     ninfer_text
     ninfer_media_decode)
 add_library(ninfer::engine ALIAS ninfer_engine)

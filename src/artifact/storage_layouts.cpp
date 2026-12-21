@@ -31,18 +31,21 @@ struct QuantGeometry {
     std::uint64_t group_size;
     std::uint64_t base_bytes_per_group;
     std::uint64_t high_bytes_per_group;
+    std::uint64_t scale_bytes_per_group;
 };
 
 QuantGeometry quant_geometry(NumericFormat format) {
     switch (format) {
     case NumericFormat::Q4G64_F16S:
-        return {64, 32, 0};
+        return {64, 32, 0, 2};
     case NumericFormat::Q5G64_F16S:
-        return {64, 32, 8};
+        return {64, 32, 8, 2};
     case NumericFormat::Q6G64_F16S:
-        return {64, 32, 16};
+        return {64, 32, 16, 2};
     case NumericFormat::W8G32_F16S:
-        return {32, 32, 0};
+        return {32, 32, 0, 2};
+    case NumericFormat::MXFP8:
+        return {32, 32, 0, 1};
     default:
         throw ArtifactError("row-split-k128-v1 requires a grouped quantized format");
     }
@@ -51,12 +54,14 @@ QuantGeometry quant_geometry(NumericFormat format) {
 std::uint64_t direct_word_bytes(NumericFormat format) {
     switch (format) {
     case NumericFormat::BF16:
+    case NumericFormat::FP16:
+    case NumericFormat::U16:
         return 2;
     case NumericFormat::FP32:
     case NumericFormat::I32:
         return 4;
     default:
-        throw ArtifactError("contiguous-le-v1 requires BF16, FP32, or I32");
+        throw ArtifactError("contiguous-le-v1 requires BF16, FP16, U16, FP32, or I32");
     }
 }
 
@@ -66,6 +71,10 @@ std::string_view format_name(NumericFormat format) noexcept {
     switch (format) {
     case NumericFormat::BF16:
         return "BF16";
+    case NumericFormat::FP16:
+        return "FP16";
+    case NumericFormat::U16:
+        return "U16";
     case NumericFormat::FP32:
         return "FP32";
     case NumericFormat::I32:
@@ -82,6 +91,8 @@ std::string_view format_name(NumericFormat format) noexcept {
         return "NVFP4";
     case NumericFormat::FP8_E4M3FN_ROW_BF16S:
         return "FP8_E4M3FN_ROW_BF16S";
+    case NumericFormat::MXFP8:
+        return "MXFP8";
     }
     return {};
 }
@@ -157,7 +168,8 @@ RowSplitGeometry row_split_geometry(NumericFormat format, std::span<const std::u
     const auto groups        = checked_mul(out.rows, out.groups_per_row, "physical group count");
     out.low_plane_bytes      = checked_mul(groups, out.low_bytes_per_group, "base plane bytes");
     out.high_plane_bytes     = checked_mul(groups, out.high_bytes_per_group, "high plane bytes");
-    out.scale_plane_bytes    = checked_mul(groups, 2, "scale plane bytes");
+    out.scale_plane_bytes =
+        checked_mul(groups, format_geometry.scale_bytes_per_group, "scale plane bytes");
     out.high_plane_offset    = align_up(out.low_plane_bytes, kTensorAlignment, "high plane offset");
     const auto aligned_high =
         align_up(out.high_plane_bytes, kTensorAlignment, "scale plane alignment");

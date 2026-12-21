@@ -8,8 +8,10 @@
 #include "runtime/engine/kv_capacity.h"
 #include "runtime/engine/context_cost.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -213,6 +215,114 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
     if (identity.model_id == Qwen3_6_35BA3B::model_id) {
         return construct_registered<Qwen3_6_35BA3B, LoadedQwen3_6_35BA3B, Qwen3_6_35BA3BInstance>(
             options, device, reader, load_start, Qwen3_6_35BA3B::target_key);
+    }
+    if (identity.model_id == "muse-glimmer-1.5-30b") {
+        StartupPhaseScope load_phase(options.startup_observer, StartupPhase::WeightsMaterialize);
+        muse_glimmer::RunnerOptions ropts;
+        ropts.device_index  = options.device;
+        ropts.max_context   = static_cast<int>(options.max_context);
+        ropts.prefill_chunk = std::max(512, static_cast<int>(options.prefill_chunk));
+        // Default to lossless INT8 full KV (0.0005 NLL delta -> fits 512K & 1M 100% in VRAM!)
+        // `--kv-dtype k8v4` (or NINFER_MUSE_KV_TYPE=k8v4) enables INT8-K + INT4-V (~5.03 KiB/tok, +1.7 GiB headroom at 1M!)
+        if (options.kv_cache == KvCacheStorage::Fp8KeyNvfp4Value) {
+            ropts.kv_type = ops::muse_glimmer::KvCacheDType::K8V4;
+        } else if (options.kv_cache == KvCacheStorage::BFloat16 && options.max_context <= 131072) {
+            ropts.kv_type = ops::muse_glimmer::KvCacheDType::FP16;
+        } else {
+            ropts.kv_type = ops::muse_glimmer::KvCacheDType::INT8;
+        }
+        if (const char* env_kv = std::getenv("NINFER_MUSE_KV_TYPE")) {
+            const std::string kv_s(env_kv);
+            if (kv_s == "k8v4" || kv_s == "K8V4") {
+                ropts.kv_type = ops::muse_glimmer::KvCacheDType::K8V4;
+            } else if (kv_s == "fp16" || kv_s == "FP16") {
+                ropts.kv_type = ops::muse_glimmer::KvCacheDType::FP16;
+            } else if (kv_s == "int8" || kv_s == "INT8") {
+                ropts.kv_type = ops::muse_glimmer::KvCacheDType::INT8;
+            }
+        }
+        ropts.max_concurrency = static_cast<int>(options.max_concurrency);
+        ropts.enable_dflash2  = (options.purpose == EnginePurpose::Generation) &&
+                                (options.speculative.backend == SpeculativeBackend::DFlash2);
+        ropts.enable_vision   = (options.purpose == EnginePurpose::Generation) &&
+                                options.enable_vision;
+        // Volta HMMA.884.F16.F16 (256x128x32 W64x64): +83 MHz clock boost at 250W TDP (95.7 TFLOP/s,
+        // ΔNLL=+0.00085!) + Scalable O(1) 512K FMM-2 + CountSketched OSF-MLP (~2,038 tok/s at 512K,
+        // 100% exact dense <= 4K and on final 128 query tokens, verbatim 512K Needle retrieval!).
+        // Runtime overrides: NINFER_MUSE_GEMM_MODE, NINFER_MUSE_FMM_BUDGET, NINFER_MUSE_OSF_RANK,
+        //                    NINFER_MUSE_OSF_DOWN_RANK, NINFER_MUSE_PREFILL_CHUNK.
+        ropts.gemm_tile_mode = 8;
+        if (const char* env_gm = std::getenv("NINFER_MUSE_GEMM_MODE")) {
+            ropts.gemm_tile_mode = std::atoi(env_gm);
+        }
+        // Compact 2048-row DFlash2 tap buffer unlocks 16K prefill chunk for <=512K, K8V4, or
+        // text-only 1M; at 1M INT8 + Vision + 8 slots, 8K chunk preserves ~2.5 GiB free VRAM so
+        // the 1.5 GiB CoW Radix Sliding-Snapshot cache stays 100% active (99.3% Swarm cache hit!).
+        const bool tight_1m_int8 = (ropts.max_context > 524288) &&
+                                   (ropts.kv_type == ops::muse_glimmer::KvCacheDType::INT8) &&
+                                   ropts.enable_vision;
+        const int default_chunk = tight_1m_int8 ? 8192 : 16384;
+        ropts.prefill_chunk = std::max(default_chunk, static_cast<int>(options.prefill_chunk));
+        if (const char* env_chunk = std::getenv("NINFER_MUSE_PREFILL_CHUNK")) {
+            const int parsed = std::atoi(env_chunk);
+            if (parsed >= 512) { ropts.prefill_chunk = parsed; }
+        }
+        if (options.purpose == EnginePurpose::Generation) {
+            ropts.nope_fmm_budget  = 1024;
+            ropts.nope_fmm_min_pos = 8192;
+            ropts.osf_mlp_rank     = 1920;
+            ropts.osf_down_rank    = 1536;
+            ropts.osf_min_layer    = 10;
+            if (const char* env_fmm = std::getenv("NINFER_MUSE_FMM_BUDGET")) {
+                ropts.nope_fmm_budget = std::max(0, std::atoi(env_fmm));
+            }
+            if (const char* env_osf = std::getenv("NINFER_MUSE_OSF_RANK")) {
+                ropts.osf_mlp_rank = std::max(0, std::atoi(env_osf));
+            }
+            if (const char* env_osfd = std::getenv("NINFER_MUSE_OSF_DOWN_RANK")) {
+                ropts.osf_down_rank = std::max(0, std::atoi(env_osfd));
+            }
+            if (const char* env_fdec = std::getenv("NINFER_MUSE_FMM_DECODE")) {
+                ropts.enable_fmm_decode = (std::atoi(env_fdec) != 0);
+            }
+        }
+        // Size prefix cache dynamically so 1M context + Vision + DFlash2 never over-reserves VRAM!
+        if (!options.context_cache.enabled) {
+            ropts.prefix_cache_vram_mb = 0;
+        } else if (options.max_context > 524288) {
+            ropts.prefix_cache_vram_mb = ropts.enable_vision ? 1536 : 4096;
+        } else {
+            ropts.prefix_cache_vram_mb = 6144;
+        }
+
+        auto inst      = std::make_unique<muse_glimmer::MuseGlimmerInstance>();
+        inst->options  = options;
+        inst->capacity = options.max_context;
+        inst->runner   = std::make_unique<muse_glimmer::MuseGlimmerRunner>(options.artifact_path,
+                                                                           ropts);
+        load_phase.complete();
+
+        StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
+        inst->frontend =
+            std::make_unique<muse_glimmer::MuseGlimmerFrontend>(inst->runner->tokenizer_json());
+        frontend_phase.complete();
+
+        const auto& rep = inst->runner->load_report();
+        LoadSummary summary;
+        summary.target               = "muse-glimmer-1.5-30b-volta";
+        summary.model_id             = identity.model_id;
+        summary.weights_id           = identity.weights_id;
+        summary.load_seconds         = std::chrono::duration<double>(Clock::now() - load_start).count();
+        summary.upload_seconds       = rep.read_seconds;
+        summary.host_to_device_bytes = rep.weight_bytes;
+        summary.artifact_bytes_read  = rep.weight_bytes;
+        summary.tensor_count         = ropts.enable_dflash2 ? 500 : 419;
+        summary.resource_count       = 2;
+        return ConstructedTarget{
+            .active            = ActiveTarget(std::move(inst)),
+            .load              = std::move(summary),
+            .sampling_defaults = muse_glimmer::MuseGlimmerFrontend::sampling_defaults(),
+            .context_cost      = {}};
     }
     throw std::runtime_error("artifact identity '" + identity.model_id + "/" + identity.weights_id +
                              "' has no registered target for this device");

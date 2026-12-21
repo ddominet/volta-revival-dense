@@ -28,3 +28,11 @@ target_include_directories(ninfer-perplexity PRIVATE
   ${PROJECT_SOURCE_DIR}/third_party
   ${CMAKE_CURRENT_SOURCE_DIR}/perplexity)
 target_link_libraries(ninfer-perplexity PRIVATE ninfer_engine ninfer_product_logging)
+
+add_executable(ninfer-muse-bench
+  muse_bench/main.cpp)
+target_include_directories(ninfer-muse-bench PRIVATE
+  ${PROJECT_SOURCE_DIR}/include
+  ${PROJECT_SOURCE_DIR}/src
+  ${PROJECT_SOURCE_DIR}/third_party)
+target_link_libraries(ninfer-muse-bench PRIVATE ninfer_muse_glimmer)

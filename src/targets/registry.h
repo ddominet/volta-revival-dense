@@ -2,6 +2,7 @@
 
 #include "ninfer/types.h"
 #include "runtime/engine/context_cost.h"
+#include "targets/muse_glimmer/muse_glimmer_core.h"
 #include <ninfer/targets/qwen3_6_27b/package.h>
 #include <ninfer/targets/qwen3_6_35b_a3b/package.h>
 
@@ -77,8 +78,9 @@ struct Qwen3_6_35BA3BInstance {
     Qwen3_6_35BA3BInstance& operator=(const Qwen3_6_35BA3BInstance&) = delete;
 };
 
-using ActiveTarget =
-    std::variant<std::unique_ptr<Qwen3_6_27BInstance>, std::unique_ptr<Qwen3_6_35BA3BInstance>>;
+using ActiveTarget = std::variant<std::unique_ptr<Qwen3_6_27BInstance>,
+                                  std::unique_ptr<Qwen3_6_35BA3BInstance>,
+                                  std::unique_ptr<muse_glimmer::MuseGlimmerInstance>>;
 
 struct ConstructedTarget {
     ActiveTarget active;

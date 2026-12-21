@@ -122,15 +122,18 @@ std::string context_capacity_error(std::size_t prompt_tokens, std::uint32_t max_
 
 class PreparedPrompt::Impl {
 public:
+    using Payload =
+        std::variant<targets::qwen3_6::PreparedPrompt, targets::muse_glimmer::MusePreparedPrompt>;
+
     Impl(PromptSummary prompt_summary, PromptPreparationStats preparation, SamplingMode mode,
-         targets::qwen3_6::PreparedPrompt prepared)
+         Payload prepared)
         : summary(std::move(prompt_summary)), prepare(std::move(preparation)), sampling_mode(mode),
           value(std::move(prepared)) {}
 
     PromptSummary summary;
     PromptPreparationStats prepare;
     SamplingMode sampling_mode = SamplingMode::Thinking;
-    targets::qwen3_6::PreparedPrompt value;
+    Payload value;
 };
 
 PreparedPrompt::PreparedPrompt() noexcept                            = default;
@@ -218,10 +221,12 @@ class Engine::Impl {
 public:
     using Core27      = runtime::EngineCore<targets::Qwen3_6_27BInstance>;
     using Core35      = runtime::EngineCore<targets::Qwen3_6_35BA3BInstance>;
+    using CoreMuse    = targets::muse_glimmer::MuseGlimmerCore;
     using ScoreCore27 = runtime::CausalScoreCore<targets::Qwen3_6_27BInstance>;
     using ScoreCore35 = runtime::CausalScoreCore<targets::Qwen3_6_35BA3BInstance>;
     using Core = std::variant<std::monostate, std::unique_ptr<Core27>, std::unique_ptr<Core35>,
-                              std::unique_ptr<ScoreCore27>, std::unique_ptr<ScoreCore35>>;
+                              std::unique_ptr<CoreMuse>, std::unique_ptr<ScoreCore27>,
+                              std::unique_ptr<ScoreCore35>>;
 
     explicit Impl(EngineOptions engine_options)
         : options(normalize_engine_options(std::move(engine_options))),
@@ -236,7 +241,9 @@ public:
             [&](auto& target_ptr) -> Core {
                 using Instance =
                     typename std::remove_reference_t<decltype(target_ptr)>::element_type;
-                if constexpr (std::is_same_v<Instance, targets::Qwen3_6_27BInstance>) {
+                if constexpr (std::is_same_v<Instance, targets::muse_glimmer::MuseGlimmerInstance>) {
+                    return std::make_unique<CoreMuse>(*target_ptr);
+                } else if constexpr (std::is_same_v<Instance, targets::Qwen3_6_27BInstance>) {
                     if (options.purpose == EnginePurpose::CausalScoring) {
                         return std::make_unique<ScoreCore27>(*target_ptr, device);
                     }
@@ -289,14 +296,32 @@ PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& cont
     return std::visit(
         [&](const auto& target_ptr) -> PreparedPrompt {
             if (target_ptr == nullptr) { throw std::logic_error("Engine target is not active"); }
-            auto prepared      = target_ptr->loaded->frontend.prepare(std::move(input), control);
-            PromptSummary info = prepared.summary();
-            if (info.prompt_tokens > target_ptr->capacity) {
-                throw std::logic_error("target Frontend admitted a prompt beyond Engine capacity");
+            using Instance = typename std::remove_reference_t<decltype(target_ptr)>::element_type;
+            if constexpr (std::is_same_v<Instance, targets::muse_glimmer::MuseGlimmerInstance>) {
+                const auto t0 = std::chrono::steady_clock::now();
+                auto prepared = target_ptr->frontend->prepare(input);
+                if (prepared.token_ids.size() > target_ptr->capacity) {
+                    throw RequestError(
+                        RequestErrorKind::ContextLengthExceeded,
+                        context_capacity_error(prepared.token_ids.size(), target_ptr->capacity));
+                }
+                const double sec =
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                PromptSummary info{.prompt_tokens = static_cast<std::uint32_t>(prepared.token_ids.size()),
+                                   .has_media     = false};
+                PromptPreparationStats prep{.seconds = sec, .tokenize_seconds = sec};
+                return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
+                    info, prep, sampling_mode, std::move(prepared)));
+            } else {
+                auto prepared      = target_ptr->loaded->frontend.prepare(std::move(input), control);
+                PromptSummary info = prepared.summary();
+                if (info.prompt_tokens > target_ptr->capacity) {
+                    throw std::logic_error("target Frontend admitted a prompt beyond Engine capacity");
+                }
+                const PromptPreparationStats preparation = prepared.preparation_stats();
+                return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
+                    info, preparation, sampling_mode, std::move(prepared)));
             }
-            const PromptPreparationStats preparation = prepared.preparation_stats();
-            return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
-                info, preparation, sampling_mode, std::move(prepared)));
         },
         impl_->active);
 }
@@ -313,15 +338,25 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids,
                 throw RequestError(RequestErrorKind::ContextLengthExceeded,
                                    context_capacity_error(token_ids.size(), target_ptr->capacity));
             }
-            auto prepared      = target_ptr->loaded->frontend.prepare_tokens(std::move(token_ids),
-                                                                             allow_prefix_identity);
-            PromptSummary info = prepared.summary();
-            if (info.prompt_tokens > target_ptr->capacity) {
-                throw std::logic_error("target Frontend admitted prompt tokens beyond capacity");
+            using Instance = typename std::remove_reference_t<decltype(target_ptr)>::element_type;
+            if constexpr (std::is_same_v<Instance, targets::muse_glimmer::MuseGlimmerInstance>) {
+                auto prepared = target_ptr->frontend->prepare_tokens(std::move(token_ids),
+                                                                     allow_prefix_identity);
+                PromptSummary info{.prompt_tokens = static_cast<std::uint32_t>(prepared.token_ids.size()),
+                                   .has_media     = false};
+                return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
+                    info, PromptPreparationStats{}, SamplingMode::Thinking, std::move(prepared)));
+            } else {
+                auto prepared = target_ptr->loaded->frontend.prepare_tokens(std::move(token_ids),
+                                                                            allow_prefix_identity);
+                PromptSummary info = prepared.summary();
+                if (info.prompt_tokens > target_ptr->capacity) {
+                    throw std::logic_error("target Frontend admitted prompt tokens beyond capacity");
+                }
+                const PromptPreparationStats preparation = prepared.preparation_stats();
+                return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
+                    info, preparation, SamplingMode::Thinking, std::move(prepared)));
             }
-            const PromptPreparationStats preparation = prepared.preparation_stats();
-            return PreparedPrompt(std::make_unique<PreparedPrompt::Impl>(
-                info, preparation, SamplingMode::Thinking, std::move(prepared)));
         },
         impl_->active);
 }
@@ -331,7 +366,12 @@ std::vector<TokenId> Engine::tokenize_text(std::string_view text) const {
     return std::visit(
         [&](const auto& target_ptr) {
             if (target_ptr == nullptr) { throw std::logic_error("Engine target is not active"); }
-            return target_ptr->loaded->frontend.tokenize_text(text);
+            using Instance = typename std::remove_reference_t<decltype(target_ptr)>::element_type;
+            if constexpr (std::is_same_v<Instance, targets::muse_glimmer::MuseGlimmerInstance>) {
+                return target_ptr->frontend->encode(text, /*parse_special_tokens=*/false);
+            } else {
+                return target_ptr->loaded->frontend.tokenize_text(text);
+            }
         },
         impl_->active);
 }
@@ -354,9 +394,13 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
     std::vector<float> result  = std::visit(
         [&](auto& core) -> std::vector<float> {
             using CoreState = std::remove_cvref_t<decltype(core)>;
-            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::ScoreCore27>> ||
-                          std::is_same_v<CoreState, std::unique_ptr<Impl::ScoreCore35>>) {
-                return core->score(std::move(prompt.impl_->value), first_target);
+            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::CoreMuse>>) {
+                auto& mp = std::get<targets::muse_glimmer::MusePreparedPrompt>(prompt.impl_->value);
+                return core->score_tokens(std::move(mp.token_ids), first_target);
+            } else if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::ScoreCore27>> ||
+                                 std::is_same_v<CoreState, std::unique_ptr<Impl::ScoreCore35>>) {
+                auto& qp = std::get<targets::qwen3_6::PreparedPrompt>(prompt.impl_->value);
+                return core->score(std::move(qp), first_target);
             } else {
                 throw std::logic_error("Engine scoring core is unavailable");
             }
@@ -373,7 +417,12 @@ std::uint32_t Engine::count_tokens(PromptInput input, const PreparationControl& 
     return std::visit(
         [&](const auto& target_ptr) {
             if (target_ptr == nullptr) { throw std::logic_error("Engine target is not active"); }
-            return target_ptr->loaded->frontend.count_tokens(std::move(input), control);
+            using Instance = typename std::remove_reference_t<decltype(target_ptr)>::element_type;
+            if constexpr (std::is_same_v<Instance, targets::muse_glimmer::MuseGlimmerInstance>) {
+                return target_ptr->frontend->count_tokens(input);
+            } else {
+                return target_ptr->loaded->frontend.count_tokens(std::move(input), control);
+            }
         },
         impl_->active);
 }
@@ -383,7 +432,12 @@ PromptCapabilities Engine::prompt_capabilities() const {
     return std::visit(
         [](const auto& target_ptr) {
             if (target_ptr == nullptr) { throw std::logic_error("Engine target is not active"); }
-            return target_ptr->loaded->frontend.prompt_capabilities();
+            using Instance = typename std::remove_reference_t<decltype(target_ptr)>::element_type;
+            if constexpr (std::is_same_v<Instance, targets::muse_glimmer::MuseGlimmerInstance>) {
+                return target_ptr->frontend->prompt_capabilities();
+            } else {
+                return target_ptr->loaded->frontend.prompt_capabilities();
+            }
         },
         impl_->active);
 }
@@ -453,10 +507,18 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
             } else if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::ScoreCore27>> ||
                                  std::is_same_v<CoreState, std::unique_ptr<Impl::ScoreCore35>>) {
                 throw std::logic_error("Engine generation core is unavailable");
+            } else if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::CoreMuse>>) {
+                auto& mp        = std::get<targets::muse_glimmer::MusePreparedPrompt>(prompt.impl_->value);
+                auto submission = core->submit(std::move(mp), prompt_summary, prepare_seconds,
+                                               std::move(resolved_options), consumer_mode,
+                                               observation, pending_deadline);
+                return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
+                    impl_, std::move(submission), resolved_sampling));
             } else {
-                auto submission = core->submit(std::move(prompt.impl_->value), prompt_summary,
-                                               prepare_seconds, std::move(resolved_options),
-                                               consumer_mode, observation, pending_deadline);
+                auto& qp        = std::get<targets::qwen3_6::PreparedPrompt>(prompt.impl_->value);
+                auto submission = core->submit(std::move(qp), prompt_summary, prepare_seconds,
+                                               std::move(resolved_options), consumer_mode,
+                                               observation, pending_deadline);
                 return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
                     impl_, std::move(submission), resolved_sampling));
             }
@@ -499,9 +561,14 @@ MemorySummary Engine::memory_summary() const {
 MediaCacheSummary Engine::media_cache_summary() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     return std::visit(
-        [](const auto& target_ptr) {
+        [](const auto& target_ptr) -> MediaCacheSummary {
             if (target_ptr == nullptr) { throw std::logic_error("Engine target is not active"); }
-            return target_ptr->loaded->frontend.media_cache_summary();
+            using Instance = typename std::remove_reference_t<decltype(target_ptr)>::element_type;
+            if constexpr (std::is_same_v<Instance, targets::muse_glimmer::MuseGlimmerInstance>) {
+                return MediaCacheSummary{};
+            } else {
+                return target_ptr->loaded->frontend.media_cache_summary();
+            }
         },
         impl_->active);
 }

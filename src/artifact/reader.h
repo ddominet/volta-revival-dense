@@ -20,6 +20,8 @@ public:
 
 enum class NumericFormat {
     BF16,
+    FP16,
+    U16,
     FP32,
     I32,
     Q4G64_F16S,
@@ -28,6 +30,7 @@ enum class NumericFormat {
     W8G32_F16S,
     NVFP4,
     FP8_E4M3FN_ROW_BF16S,
+    MXFP8,
 };
 
 enum class StorageLayout {
@@ -148,6 +151,8 @@ public:
     PayloadSpan payload(const ObjectDescriptor& object) const;
     PayloadSpan payload(std::string_view name) const;
     std::size_t read_direct(std::uint64_t absolute_offset, std::span<std::byte> destination) const;
+    // Drop mapped file pages from Linux host page cache (keeps host RAM free for sibling GPU!).
+    void release_host_cache() noexcept;
 
 private:
     struct Impl;
