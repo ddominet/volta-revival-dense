@@ -2,7 +2,7 @@
 
 **Muse-Glimmer 1.5 30B and Qwen3.8-27B on one Tesla V100.** This C++/CUDA inference server runs **Muse-Glimmer 1.5 30B** with a **1,048,576-token context** and **Qwen3.8-27B** with a **262,144-token context** on a single NVIDIA Tesla V100 32 GB (`sm_70`). It serves text and images through OpenAI- and Anthropic-compatible HTTP APIs and a local CLI.
 
-This repository is version 5.0.2 of volta-revival-dense (until 5.0 named volta-revival-27B, and before 4.0 ninfer-v100-fast), forked from [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100), which ported [Neroued/ninfer](https://github.com/Neroued/ninfer) to the V100. Version 5.0 adds Muse-Glimmer 1.5 30B, read from the NInfer-all artifact format of [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all). Qwen3.8-27B serving is unchanged from 4.0; the v4.0 README, with its Qwen3.8-27B benchmark tables, is kept at [docs/history/README-v4.0.md](docs/history/README-v4.0.md). The sibling Qwen4 project is [ddominet/volta-revival-35B](https://github.com/ddominet/volta-revival-35B).
+This repository is version 5.0.3 of volta-revival-dense (until 5.0 named volta-revival-27B, and before 4.0 ninfer-v100-fast), forked from [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100), which ported [Neroued/ninfer](https://github.com/Neroued/ninfer) to the V100. Version 5.0 adds Muse-Glimmer 1.5 30B, read from the NInfer-all artifact format of [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all). Qwen3.8-27B serving is unchanged from 4.0; the v4.0 README, with its Qwen3.8-27B benchmark tables, is kept at [docs/history/README-v4.0.md](docs/history/README-v4.0.md). The sibling Qwen4 project is [ddominet/volta-revival-35B](https://github.com/ddominet/volta-revival-35B).
 
 Version `5.0`. [Muse-Glimmer guide](docs/muse-glimmer.md) · [Qwen3.8-27B benchmarks (v4.0)](docs/history/README-v4.0.md) · [Documentation](docs/README.md) · [HTTP serving](docs/serving.md) · [CLI guide](docs/cli.md)
 
@@ -188,8 +188,7 @@ Muse-Glimmer 1.5 30B:
   --kv-dtype int8 \
   --spec dflash2 --draft-tokens 7 \
   --preserve-thinking \
-  --default-thinking-budget 1024 \
-  --default-max-tokens 16384 \
+  --default-max-tokens 1048576 \
   --host-kv-mib 2048 \
   --host-state-slots 4 \
   --vision

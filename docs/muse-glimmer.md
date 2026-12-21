@@ -56,7 +56,7 @@ of its drafts.
   --max-context 1048576 \
   --max-concurrency 4 --pending-timeout-ms 900000 \
   --kv-dtype int8 --spec dflash2 --draft-tokens 7 \
-  --preserve-thinking --default-thinking-budget 1024 --default-max-tokens 16384 \
+  --preserve-thinking --default-max-tokens 1048576 \
   --host-kv-mib 2048 --host-state-slots 4 \
   --vision
 ```
@@ -93,7 +93,10 @@ tokens, about 0.9 GiB while it is read). A larger pool has to take that room:
 Muse-Glimmer writes its reasoning as a separate `to=self` message before the answer. The server returns it
 as `reasoning_content`.
 
-- `--default-thinking-budget N` caps reasoning for every request.
+- No budget by default: the recommended command lets the model reason as long as it needs, and a request
+  without `max_tokens` may use the rest of its context (`--default-max-tokens 1048576`).
+- `--default-thinking-budget N` caps reasoning for every request; a budget of about 1,024 tokens makes short
+  answers faster, but cuts long reasoning short.
 - OpenAI chat requests can set `"thinking_budget": N`; Anthropic requests use `thinking.budget_tokens`.
 - At the budget, the server ends the reasoning message and starts the answer itself, so the model answers
   instead of reasoning on. Speculative decoding continues after the switch.
