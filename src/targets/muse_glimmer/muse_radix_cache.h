@@ -170,7 +170,9 @@ public:
             active_refs_[p] = 1;
             return p;
         }
-        if (evict_one_lru_leaf()) {
+        // One O(entries) scan evicts a batch of LRU leaves: a full-pool long prefill would
+        // otherwise rescan the whole tree for every single page it allocates.
+        if (evict_lru_leaves(kEvictBatch) > 0 || evict_one_lru_leaf()) {
             const int p = free_pages_.back();
             free_pages_.pop_back();
             active_refs_[p] = 1;
@@ -211,11 +213,15 @@ public:
     // Commit complete 64-token pages of a sequence into the Radix tree for CoW sharing!
     // If an identical key already exists in Radix, the caller's duplicate page can be left
     // un-inserted (it will return to free_pages_ when unpinned).
+    // Commits the complete 64-token pages of `tokens` whose KV has been written: only the first
+    // `written_tokens` positions are valid (a cancelled prefill leaves the rest unwritten).
     void commit_sequence_pages(const std::vector<std::int32_t>& tokens,
                                const std::vector<std::uint64_t>& img_hashes,
-                               const std::vector<int>& slot_pages) {
-        const int full_pages = std::min(static_cast<int>(tokens.size()) / kPageTokens,
-                                        static_cast<int>(slot_pages.size()));
+                               const std::vector<int>& slot_pages, int written_tokens) {
+        const int full_pages =
+            std::min({static_cast<int>(tokens.size()) / kPageTokens,
+                      std::max(0, written_tokens) / kPageTokens,
+                      static_cast<int>(slot_pages.size())});
         std::uint64_t parent_h = 0ULL;
         RadixBlockKey prev_key{};
         bool has_prev           = false;
@@ -258,6 +264,49 @@ public:
     }
 
 private:
+    static constexpr int kEvictBatch = 32;
+
+    // Evicts up to `max_n` unpinned leaf entries, least recently used first (deeper first on ties),
+    // with a single scan. Returns the number of pages returned to the free list.
+    int evict_lru_leaves(int max_n) {
+        struct Cand {
+            std::uint64_t last_used;
+            int depth;
+            decltype(radix_.begin()) it;
+        };
+        std::vector<Cand> cands;
+        for (auto it = radix_.begin(); it != radix_.end(); ++it) {
+            const auto& e = it->second;
+            if (active_refs_[e.phys_page] != 0 || e.child_count > 0) { continue; }
+            cands.push_back({e.last_used, e.depth_pages, it});
+        }
+        if (cands.empty()) { return 0; }
+        const int n = std::min(max_n, static_cast<int>(cands.size()));
+        std::partial_sort(cands.begin(), cands.begin() + n, cands.end(),
+                          [](const Cand& a, const Cand& b) {
+                              return a.last_used < b.last_used ||
+                                     (a.last_used == b.last_used && a.depth > b.depth);
+                          });
+        int freed = 0;
+        for (int i = 0; i < n; ++i) {
+            auto victim    = cands[static_cast<std::size_t>(i)].it;
+            const int phys = victim->second.phys_page;
+            if (victim->second.has_parent) {
+                auto pit = radix_.find(victim->second.parent_key);
+                if (pit != radix_.end() && pit->second.child_count > 0) {
+                    --pit->second.child_count;
+                }
+            }
+            radix_.erase(victim);
+            in_radix_[phys] = 0;
+            if (active_refs_[phys] == 0) {
+                free_pages_.push_back(phys);
+                ++freed;
+            }
+        }
+        return freed;
+    }
+
     bool evict_one_lru_leaf() {
         auto victim = radix_.end();
         for (auto it = radix_.begin(); it != radix_.end(); ++it) {

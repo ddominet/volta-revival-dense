@@ -61,6 +61,9 @@ struct MuseGlimmerConfig {
 struct RunnerOptions {
     int device_index                        = 0;
     int max_context                         = 65536;
+    // Physical KV pool shared by all slots, in tokens; 0 = max_context. A pool larger than
+    // max_context lets concurrent sessions hold more context in total (each still <= max_context).
+    int kv_pool_tokens                      = 0;
     int prefill_chunk                       = 4096;
     ops::muse_glimmer::KvCacheDType kv_type = ops::muse_glimmer::KvCacheDType::INT8;
     bool profile_layers                     = false;
@@ -254,6 +257,9 @@ public:
     std::vector<std::int32_t> verify_step(const std::vector<std::int32_t>& tokens, int start_pos,
                                           StepTiming* timing = nullptr);
 
+    // Sets the full-layer decode page-screening budget (0 = dense) and drops captured graphs.
+    void set_decode_page_budget(int pages, float radius_weight = 1.0f);
+
     // Returns true if the DFlash2 drafter was loaded from the artifact.
     bool has_dflash2() const noexcept;
 
@@ -300,6 +306,7 @@ public:
     // Multi-Agent Continuous-Batching & CoW Multimodal Radix API (B = 1..8)
     // -----------------------------------------------------------------------
     int max_batch_slots() const noexcept;
+    int kv_pool_tokens() const noexcept;
     int free_batch_slots() const noexcept;
     bool batch_slot_dflash_synced(int slot_id) const noexcept;
 

@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace ninfer::ops::muse_glimmer {
@@ -1070,20 +1071,34 @@ __global__ void gqa16_decode_merge_gate_prescale_fast_kernel(
 
     float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
     float l_sum = 0.0f;
-    for (int s = 0; s < num_splits; ++s) {
-        const float ms = split_m[h_base + s];
-        if (ms > -1.0e29f) {
-            const float w = __expf(ms - m_max);
-            l_sum += split_l[h_base + s] * w;
-            const uint2 raw = __ldg(
-                reinterpret_cast<const uint2*>(split_o + (h_base + s) * kHeadDim) + lane);
-            const auto* h2 = reinterpret_cast<const half2*>(&raw);
-            const float2 a = __half22float2(h2[0]);
-            const float2 b = __half22float2(h2[1]);
-            o0             = fmaf(a.x, w, o0);
-            o1             = fmaf(a.y, w, o1);
-            o2             = fmaf(b.x, w, o2);
-            o3             = fmaf(b.y, w, o3);
+    // Loads for 8 splits are issued together (one warp walks ~80 splits; a dependent load per
+    // split made this kernel latency-bound). Accumulation order is unchanged: bit-identical.
+    constexpr int kPf = 8;
+    for (int s0 = 0; s0 < num_splits; s0 += kPf) {
+        float ms[kPf], ls[kPf];
+        uint2 raw[kPf];
+#pragma unroll
+        for (int j = 0; j < kPf; ++j) {
+            const int s = s0 + j;
+            ms[j]       = (s < num_splits) ? split_m[h_base + s] : -1.0e30f;
+            ls[j]       = (s < num_splits) ? split_l[h_base + s] : 0.0f;
+            raw[j]      = (s < num_splits)
+                              ? __ldg(reinterpret_cast<const uint2*>(split_o + (h_base + s) * kHeadDim) + lane)
+                              : make_uint2(0u, 0u);
+        }
+#pragma unroll
+        for (int j = 0; j < kPf; ++j) {
+            if (ms[j] > -1.0e29f) {
+                const float w = __expf(ms[j] - m_max);
+                l_sum += ls[j] * w;
+                const auto* h2 = reinterpret_cast<const half2*>(&raw[j]);
+                const float2 a = __half22float2(h2[0]);
+                const float2 b = __half22float2(h2[1]);
+                o0             = fmaf(a.x, w, o0);
+                o1             = fmaf(a.y, w, o1);
+                o2             = fmaf(b.x, w, o2);
+                o3             = fmaf(b.y, w, o3);
+            }
         }
     }
 
@@ -1138,6 +1153,132 @@ __global__ void gqa16_decode_merge_gate_prescale_fast_kernel(
                              (static_cast<std::int64_t>(tok) * kQHeads + head) * kHeadDim)[lane] =
         out_raw;
 }
+
+// Head-parallel split-K merge + gate (stage 1 of 2): identical per-head math to the fused kernel
+// above, spread over tokens x 16 CTAs (2 heads each) instead of one CTA per token. Writes FP32 gated outputs and
+// each head's max |o|; gqa16_decode_prescale_kernel applies the shared per-token pow2 scale.
+__global__ void __launch_bounds__(64)
+gqa16_decode_merge_heads_kernel(
+    const half* __restrict__ split_o, const float* __restrict__ split_m,
+    const float* __restrict__ split_l, const half* __restrict__ qkvg, int num_splits,
+    float* __restrict__ o_f32, float* __restrict__ head_amax) {
+
+    const int tok  = static_cast<int>(blockIdx.x);
+    const int head = static_cast<int>(blockIdx.y) * 2 + (static_cast<int>(threadIdx.x) >> 5);
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+
+    const std::int64_t h_base = (static_cast<std::int64_t>(tok) * kQHeads + head) * num_splits;
+
+    float m_max = -1.0e30f;
+    for (int s = lane; s < num_splits; s += 32) { m_max = fmaxf(m_max, split_m[h_base + s]); }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        m_max = fmaxf(m_max, __shfl_xor_sync(0xffffffffu, m_max, off));
+    }
+
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float l_sum = 0.0f;
+    // Loads for 8 splits are issued together (one warp walks ~80 splits; a dependent load per
+    // split made this kernel latency-bound). Accumulation order is unchanged: bit-identical.
+    constexpr int kPf = 16;
+    for (int s0 = 0; s0 < num_splits; s0 += kPf) {
+        float ms[kPf], ls[kPf];
+        uint2 raw[kPf];
+#pragma unroll
+        for (int j = 0; j < kPf; ++j) {
+            const int s = s0 + j;
+            ms[j]       = (s < num_splits) ? split_m[h_base + s] : -1.0e30f;
+            ls[j]       = (s < num_splits) ? split_l[h_base + s] : 0.0f;
+            raw[j]      = (s < num_splits)
+                              ? __ldg(reinterpret_cast<const uint2*>(split_o + (h_base + s) * kHeadDim) + lane)
+                              : make_uint2(0u, 0u);
+        }
+#pragma unroll
+        for (int j = 0; j < kPf; ++j) {
+            if (ms[j] > -1.0e29f) {
+                const float w = __expf(ms[j] - m_max);
+                l_sum += ls[j] * w;
+                const auto* h2 = reinterpret_cast<const half2*>(&raw[j]);
+                const float2 a = __half22float2(h2[0]);
+                const float2 b = __half22float2(h2[1]);
+                o0             = fmaf(a.x, w, o0);
+                o1             = fmaf(a.y, w, o1);
+                o2             = fmaf(b.x, w, o2);
+                o3             = fmaf(b.y, w, o3);
+            }
+        }
+    }
+
+    const float inv_l = (l_sum > 0.0f) ? __fdividef(1.0f, l_sum) : 0.0f;
+    const uint2 g_raw = __ldg(reinterpret_cast<const uint2*>(
+                                  qkvg + static_cast<std::int64_t>(tok) * 8704 + 4608 + head * kHeadDim) +
+                              lane);
+    const auto* gh2 = reinterpret_cast<const half2*>(&g_raw);
+    const float2 ga = __half22float2(gh2[0]);
+    const float2 gb = __half22float2(gh2[1]);
+
+    o0 = (o0 * inv_l) * fast_sigmoid(ga.x);
+    o1 = (o1 * inv_l) * fast_sigmoid(ga.y);
+    o2 = (o2 * inv_l) * fast_sigmoid(gb.x);
+    o3 = (o3 * inv_l) * fast_sigmoid(gb.y);
+
+    float amax = fmaxf(fmaxf(fabsf(o0), fabsf(o1)), fmaxf(fabsf(o2), fabsf(o3)));
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    }
+    const std::int64_t ob = (static_cast<std::int64_t>(tok) * kQHeads + head) * kHeadDim;
+    reinterpret_cast<float4*>(o_f32 + ob)[lane] = make_float4(o0, o1, o2, o3);
+    if (lane == 0) { head_amax[tok * kQHeads + head] = amax; }
+}
+
+// Stage 2 of 2: per-token pow2 pre-scale from the heads' max |o| (same reduction and same
+// scale formula as the fused kernel) and the FP16 store.
+__global__ void __launch_bounds__(1024)
+gqa16_decode_prescale_kernel(const float* __restrict__ o_f32, const float* __restrict__ head_amax,
+                             half* __restrict__ attn_out_scaled, float* __restrict__ inv_sx) {
+    __shared__ float smem_max[32];
+    const int tok  = static_cast<int>(blockIdx.x);
+    const int head = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const std::int64_t ob = (static_cast<std::int64_t>(tok) * kQHeads + head) * kHeadDim;
+    const float4 ov = reinterpret_cast<const float4*>(o_f32 + ob)[lane];
+    const float o0 = ov.x, o1 = ov.y, o2 = ov.z, o3 = ov.w;
+    const float amax = head_amax[tok * kQHeads + head];
+    if (lane == 0) { smem_max[head] = amax; }
+    __syncthreads();
+    if (head == 0) {
+        float m = smem_max[lane];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, off));
+        }
+        if (lane == 0) { smem_max[0] = m; }
+    }
+    __syncthreads();
+    const float max_v = smem_max[0];
+
+    float sx  = 1.0f;
+    float isx = 1.0f;
+    if (max_v > 1.0e-12f && isfinite(max_v)) {
+        int exp = ilogbf(max_v);
+        int p   = 13 - exp;
+        if (p < -10) { p = -10; }
+        if (p > 14) { p = 14; }
+        sx  = ldexpf(1.0f, p);
+        isx = ldexpf(1.0f, -p);
+    }
+    if (head == 0 && lane == 0) { inv_sx[tok] = isx; }
+
+    uint2 out_raw;
+    auto* oh2 = reinterpret_cast<half2*>(&out_raw);
+    oh2[0]    = __floats2half2_rn(o0 * sx, o1 * sx);
+    oh2[1]    = __floats2half2_rn(o2 * sx, o3 * sx);
+    reinterpret_cast<uint2*>(attn_out_scaled +
+                             (static_cast<std::int64_t>(tok) * kQHeads + head) * kHeadDim)[lane] =
+        out_raw;
+}
+
 
 // ---------------------------------------------------------------------------
 // 3. HIGH-OCCUPANCY 8-WARP (16-TOKEN) 16-KEY-BATCHED PREFILL FLASHATTENTION-2!
@@ -2227,7 +2368,7 @@ gqa16_box_score_hmma_kernel(
     float attn_scale, int num_splits, const std::int32_t* __restrict__ f_block_tables,
     int f_pool_pages, const half* __restrict__ k_box_min, const half* __restrict__ k_box_max,
     int budget_pages, int max_pages_stride, float* __restrict__ page_scores_out,
-    std::int32_t* __restrict__ active_count_out) {
+    std::int32_t* __restrict__ active_count_out, float radius_weight) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     auto (*q_smem)[kSmemStride16H2]   = reinterpret_cast<half2 (*)[kSmemStride16H2]>(smem_raw);
     auto (*mid_smem)[kSmemStride16H2] = q_smem + 128;
@@ -2281,6 +2422,7 @@ gqa16_box_score_hmma_kernel(
     }
 
     const half2 half_c = __float2half2_rn(0.5f);
+    const half2 rad_c  = __float2half2_rn(0.5f * radius_weight);
     const half2 hz2    = __float2half2_rn(0.0f);
     auto load_box_tile = [&](auto get_logical_pg, int valid_n) {
 #pragma unroll
@@ -2296,8 +2438,8 @@ gqa16_box_score_hmma_kernel(
                 const auto* mxh  = reinterpret_cast<const half2*>(&mxv);
                 mid_smem[r][lane * 2]     = __hmul2(__hadd2(mxh[0], mnh[0]), half_c);
                 mid_smem[r][lane * 2 + 1] = __hmul2(__hadd2(mxh[1], mnh[1]), half_c);
-                rad_smem[r][lane * 2]     = __hmul2(__hsub2(mxh[0], mnh[0]), half_c);
-                rad_smem[r][lane * 2 + 1] = __hmul2(__hsub2(mxh[1], mnh[1]), half_c);
+                rad_smem[r][lane * 2]     = __hmul2(__hsub2(mxh[0], mnh[0]), rad_c);
+                rad_smem[r][lane * 2 + 1] = __hmul2(__hsub2(mxh[1], mnh[1]), rad_c);
             } else {
                 mid_smem[r][lane * 2] = hz2; mid_smem[r][lane * 2 + 1] = hz2;
                 rad_smem[r][lane * 2] = hz2; rad_smem[r][lane * 2 + 1] = hz2;
@@ -2853,16 +2995,45 @@ gqa16_decode_splitk_hmma_v3_shared_kv_kernel(
     }
 }
 
-int decode_exact_page_budget() noexcept {
+int& decode_budget_storage() noexcept {
     static int cached = -2;
+    return cached;
+}
+
+float& screen_radius_storage() noexcept {
+    static float w = -1.0f;
+    if (w < 0.0f) {
+        const char* e = std::getenv("NINFER_MUSE_SCREEN_RADIUS");
+        w             = (e != nullptr) ? std::max(0.0f, static_cast<float>(std::atof(e))) : 1.0f;
+    }
+    return w;
+}
+
+// Decode/verify page-screening budget. -1 = auto (context-dependent, below), 0 = dense,
+// >0 = fixed number of 64-token pages. NINFER_MUSE_DECODE_EXACT_PAGES overrides ("auto" or N).
+int decode_exact_page_budget_impl() noexcept {
+    int& cached = decode_budget_storage();
     if (cached == -2) {
-        cached = 1024; // 65,536 exact tokens via exact-box HMMA screening (>64K); 0 = 100% dense
+        cached = -1;
         if (const char* env = std::getenv("NINFER_MUSE_DECODE_EXACT_PAGES")) {
-            const int v = std::atoi(env);
-            cached      = (v <= 0) ? 0 : std::max(64, v);
+            if (std::strcmp(env, "auto") != 0) {
+                const int v = std::atoi(env);
+                cached      = (v <= 0) ? 0 : std::max(64, v);
+            }
         }
     }
     return cached;
+}
+
+// Auto policy, measured 2026-12-20 (KLD vs dense decode on real long text): 1024 pages is
+// near-lossless up to ~256K (KLD 4e-4 at 131K) but loses quality beyond (KLD 0.05 at 512K);
+// a larger budget above 256K restores it at a bounded decode cost.
+constexpr int kAutoBudgetBase      = 1024;
+constexpr int kAutoBudgetLongPages = 4096;  // contexts above this many pages (256K tokens) ...
+constexpr int kAutoBudgetLong      = 2048;  // ... keep this many exact pages
+int effective_page_budget(int configured, int max_pages) noexcept {
+    if (configured >= 0) { return configured; }
+    return (max_pages > kAutoBudgetLongPages) ? kAutoBudgetLong : kAutoBudgetBase;
 }
 
 void launch_decode_splitk_hmma_v3_unified(
@@ -2892,15 +3063,22 @@ void launch_decode_splitk_hmma_v3_unified(
     const int num_groups = (num_tokens + eff_tpg - 1) / eff_tpg;
     const int max_pages  = std::max(1, (max_kv_len + 63) / 64);
 
-    const int budget_pages = decode_exact_page_budget();
+    const int budget_pages = effective_page_budget(decode_exact_page_budget_impl(), max_pages);
     const bool use_screen =
         (sliding_window == 0) && (budget_pages > 0) && (k_bmin != nullptr) &&
         (k_bmax != nullptr) && (max_pages > budget_pages);
 
     const int eff_tiles = use_screen ? budget_pages : max_pages;
     const int target_ctas = (eff_tiles >= 512) ? 160 : 80;
-    const int num_splits =
-        std::max(1, std::min(eff_tiles, std::min(80, std::max(1, target_ctas / (kKvHeads * num_groups)))));
+    // Minimum 64-key pages per split: short contexts otherwise get ~1-2 pages per CTA, where the
+    // per-CTA fixed cost dominates and the merge reads 2x num_splits partials per head.
+    static const int kMinPagesPerSplit = [] {
+        const char* e = std::getenv("NINFER_MUSE_DECODE_MIN_SPLIT_PAGES");
+        return (e != nullptr) ? std::max(1, std::atoi(e)) : 1;
+    }();
+    const int num_splits = std::max(
+        1, std::min({eff_tiles / kMinPagesPerSplit, eff_tiles,
+                     std::min(80, std::max(1, target_ctas / (kKvHeads * num_groups)))}));
     const int out_splits = num_splits * 2;
 
     const std::size_t slots =
@@ -2941,7 +3119,8 @@ void launch_decode_splitk_hmma_v3_unified(
                    static_cast<unsigned>(num_groups));
         gqa16_box_score_hmma_kernel<<<sgrid, 128, kStage1Smem, stream>>>(
             q, positions, slot_ids, num_tokens, eff_tpg, attn_scale, score_splits, f_bt,
-            f_pool_pages, k_bmin, k_bmax, budget_pages, max_pages, page_scores, active_count);
+            f_pool_pages, k_bmin, k_bmax, budget_pages, max_pages, page_scores, active_count,
+            screen_radius_storage());
         CUDA_CHECK(cudaGetLastError());
 
         dim3 kgrid(1u, static_cast<unsigned>(kKvHeads), static_cast<unsigned>(num_groups));
@@ -2959,9 +3138,25 @@ void launch_decode_splitk_hmma_v3_unified(
         active_pages, active_count, budget_pages, split_o, split_m, split_l);
     CUDA_CHECK(cudaGetLastError());
 
-    gqa16_decode_merge_gate_prescale_fast_kernel<<<static_cast<unsigned>(num_tokens), 1024, 0,
-                                                   stream>>>(
-        split_o, split_m, split_l, qkvg, out_splits, attn_out_scaled, inv_sx);
+    // Two-stage merge (all SMs busy; bit-identical to the fused per-token kernel) when the
+    // workspace has room for the FP32 head outputs.
+    const std::size_t of_bytes = (static_cast<std::size_t>(num_tokens) * kQHeads * kHeadDim *
+                                      sizeof(float) + 255ULL) & ~255ULL;
+    const std::size_t am_bytes =
+        (static_cast<std::size_t>(num_tokens) * kQHeads * sizeof(float) + 255ULL) & ~255ULL;
+    if (need + of_bytes + am_bytes <= workspace_bytes) {
+        auto* o_f32     = reinterpret_cast<float*>(wb + need);
+        auto* head_amax = reinterpret_cast<float*>(wb + need + of_bytes);
+        gqa16_decode_merge_heads_kernel<<<dim3(static_cast<unsigned>(num_tokens), kQHeads / 2), 64, 0,
+                                          stream>>>(split_o, split_m, split_l, qkvg, out_splits,
+                                                    o_f32, head_amax);
+        gqa16_decode_prescale_kernel<<<static_cast<unsigned>(num_tokens), 1024, 0, stream>>>(
+            o_f32, head_amax, attn_out_scaled, inv_sx);
+    } else {
+        gqa16_decode_merge_gate_prescale_fast_kernel<<<static_cast<unsigned>(num_tokens), 1024, 0,
+                                                       stream>>>(
+            split_o, split_m, split_l, qkvg, out_splits, attn_out_scaled, inv_sx);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 #endif
@@ -3082,6 +3277,16 @@ void gqa16_attention_batched_paged_gated_prescale(
         max_kv_len, sliding_window, attn_scale, s_k, s_v, s_cap, s_stride, kv_mode, block_tables,
         pool_pages, f_k16, f_v16, f_k8, f_v8, f_ks, f_vs, k_bmin, k_bmax, attn_out_scaled, inv_sx,
         workspace, workspace_bytes, stream);
+}
+
+int decode_exact_page_budget() noexcept { return decode_exact_page_budget_impl(); }
+
+// Page-ranking radius weight: 1 = box upper bound (default), 0 = box-centre score only.
+void set_decode_screen_radius(float w) noexcept { screen_radius_storage() = std::max(0.0f, w); }
+
+// Runtime override (pages; 0 = dense). Callers must drop captured decode graphs afterwards.
+void set_decode_exact_page_budget(int pages) noexcept {
+    decode_budget_storage() = (pages < 0) ? -1 : ((pages == 0) ? 0 : std::max(64, pages));
 }
 
 } // namespace ninfer::ops::muse_glimmer

@@ -9,6 +9,7 @@
 #include "cutlass/half.h"
 
 #include <cublas_v2.h>
+#include <cstdlib>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 

@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "targets/muse_glimmer/muse_glimmer_engine.h"
 #include "targets/muse_glimmer/muse_radix_cache.h"
 
@@ -183,12 +184,13 @@ struct MuseGlimmerRunner::Impl {
     std::unique_ptr<DeviceBuffer> kv_arena;
     std::unique_ptr<DeviceBuffer> sliding_pool_arena;
     std::unique_ptr<DeviceBuffer> block_table_buf;
-    std::int32_t* d_block_tables = nullptr; // [max_slots, pool_pages]
+    std::int32_t* d_block_tables = nullptr; // [max_slots, seq_pages]
     std::int32_t* d_slot_ids     = nullptr; // [16] for batched decode/verify
     std::int32_t* h_slot_ids_pin = nullptr; // [16]
     int max_slots                = 1;
     int max_df_slots             = 1;
-    int pool_pages               = 0;
+    int pool_pages               = 0; // physical KV pages shared by all slots
+    int seq_pages                = 0; // logical pages of one sequence (max_context / 64)
     int pool_tokens              = 0;
     int sliding_ring_cap         = Cfg::kSlidingRingCap;
     std::array<mg::SlidingKvLayer, Cfg::kSlidingLayers> sliding_kv;
@@ -217,6 +219,7 @@ struct MuseGlimmerRunner::Impl {
         bool allow_prefix_reuse = true;
         int prompt_len          = 0;
         int prefilled_len       = 0;
+        int last_snap_pos       = 0; // last prefix-cache checkpoint position of this prompt
         int seq_len             = 0;
         std::int32_t pending_next_tok = -1;
         std::vector<std::int32_t> tokens;
@@ -225,6 +228,7 @@ struct MuseGlimmerRunner::Impl {
         std::vector<std::int32_t> all_vis_positions;
         std::unique_ptr<DeviceBuffer> d_vis_embeds;
         std::unordered_map<std::int32_t, int> gen_counts;
+        int pen_counted = 0; // generated tokens (from prompt_len on, incl. anchor) applied to gen_counts
         bool penalty_dirty = false;
     };
     std::vector<BatchSlot> batch_slots;
@@ -614,7 +618,9 @@ struct MuseGlimmerRunner::Impl {
         const int need_ring = opts.prefill_chunk + Cfg::kSlidingWindow;
         sliding_ring_cap    = Cfg::kSlidingRingCap;
         while (sliding_ring_cap < need_ring) { sliding_ring_cap <<= 1; }
-        pool_pages  = (opts.max_context + mg::FullKvLayer::kPageTokens - 1) / mg::FullKvLayer::kPageTokens;
+        seq_pages   = (opts.max_context + mg::FullKvLayer::kPageTokens - 1) / mg::FullKvLayer::kPageTokens;
+        pool_pages  = (std::max(opts.max_context, opts.kv_pool_tokens) + mg::FullKvLayer::kPageTokens - 1) /
+                     mg::FullKvLayer::kPageTokens;
         pool_tokens = pool_pages * mg::FullKvLayer::kPageTokens;
 
         const std::size_t s_ring_elems =
@@ -647,20 +653,20 @@ struct MuseGlimmerRunner::Impl {
         kv_arena        = std::make_unique<DeviceBuffer>(total_kv_bytes);
         report.kv_bytes = total_kv_bytes;
 
-        // Allocate device block tables [max_slots, pool_pages] and seed slot 0 with identity mapping
+        // Allocate device block tables [max_slots, seq_pages] and seed slot 0 with identity mapping
         max_slots    = std::max(1, std::min(8, opts.max_concurrency));
         max_df_slots = max_slots; // ALL 1..8 concurrent slots get 1-Pass Batched DFlash2!
         radix_pool.init(pool_pages);
         batch_slots.resize(static_cast<std::size_t>(max_slots));
 
         block_table_buf = std::make_unique<DeviceBuffer>(
-            align_up(static_cast<std::size_t>(max_slots) * pool_pages * sizeof(std::int32_t), 4096));
+            align_up(static_cast<std::size_t>(max_slots) * seq_pages * sizeof(std::int32_t), 4096));
         d_block_tables = static_cast<std::int32_t*>(block_table_buf->p);
         {
-            std::vector<std::int32_t> h_bt(static_cast<std::size_t>(pool_pages));
-            for (int p = 0; p < pool_pages; ++p) { h_bt[p] = p; }
+            std::vector<std::int32_t> h_bt(static_cast<std::size_t>(seq_pages));
+            for (int p = 0; p < seq_pages; ++p) { h_bt[p] = p; }
             for (int s = 0; s < max_slots; ++s) {
-                CUDA_CHECK(cudaMemcpyAsync(d_block_tables + static_cast<std::int64_t>(s) * pool_pages,
+                CUDA_CHECK(cudaMemcpyAsync(d_block_tables + static_cast<std::int64_t>(s) * seq_pages,
                                            h_bt.data(), h_bt.size() * sizeof(std::int32_t),
                                            cudaMemcpyHostToDevice, device.stream));
             }
@@ -715,7 +721,7 @@ struct MuseGlimmerRunner::Impl {
         }
         for (int f = 0; f < Cfg::kFullLayers; ++f) {
             full_kv[f].dtype       = opts.kv_type;
-            full_kv[f].max_context = pool_tokens;
+            full_kv[f].max_context = seq_pages * mg::FullKvLayer::kPageTokens; // logical bound
             full_kv[f].block_table = d_block_tables;
             if (opts.kv_type == mg::KvCacheDType::INT8) {
                 full_kv[f].k_i8    = reinterpret_cast<std::int8_t*>(kv_ptr);
@@ -884,11 +890,39 @@ struct MuseGlimmerRunner::Impl {
 
         // Cap VRAM prefix cache budget to safely leave >= 1.5 GiB free VRAM headroom!
         const std::size_t requested_cache = opts.prefix_cache_vram_mb * 1024ULL * 1024ULL;
-        const std::size_t safe_headroom   = 1536ULL * 1024ULL * 1024ULL;
+        // VRAM left free after the prefix cache for runtime allocations (vision inputs, cuBLAS, CUDA
+        // graphs). NINFER_MUSE_VRAM_HEADROOM_MB overrides the 1536 MiB default.
+        std::size_t headroom_mb = 1536;
+        if (const char* env_hr = std::getenv("NINFER_MUSE_VRAM_HEADROOM_MB")) {
+            headroom_mb = static_cast<std::size_t>(std::max(256, std::atoi(env_hr)));
+        }
+        const std::size_t safe_headroom   = headroom_mb * 1024ULL * 1024ULL;
         const std::size_t max_safe =
             (report.free_vram > safe_headroom) ? (report.free_vram - safe_headroom) : 0;
         prefix_budget_bytes      = std::min(requested_cache, max_safe);
         cache_stats.budget_bytes = prefix_budget_bytes;
+        log_memory_breakdown();
+    }
+
+    // One startup line with every device arena (MiB), to see where VRAM goes.
+    void log_memory_breakdown() const {
+        auto mib = [](const std::unique_ptr<DeviceBuffer>& b) {
+            return b ? static_cast<double>(b->bytes) / 1048576.0 : 0.0;
+        };
+        std::fprintf(stderr,
+                     "MUSE-MEM MiB | weights %.0f (vision %.0f, dflash %.0f) | full_kv %.0f | sliding %.0f | "
+                     "fmm %.0f | block_tables %.0f | act %.0f | workspace %.0f | gu_tmp %.0f | osf %.0f | "
+                     "df_kv %.0f | df_act %.0f | penalty %.0f | batch_last %.0f | prefix_cache_budget %.0f | "
+                     "free_after_load %.0f of %.0f\n",
+                     mib(weight_arena) + mib(vis_mxfp8_arena) + mib(vis_nvfp4_arena) + mib(vis_fp16_arena) +
+                         mib(vis_fp32_arena) + mib(df_nvfp4_arena) + mib(df_fp16_arena) + mib(df_fp32_arena),
+                     mib(vis_mxfp8_arena) + mib(vis_nvfp4_arena) + mib(vis_fp16_arena) + mib(vis_fp32_arena),
+                     mib(df_nvfp4_arena) + mib(df_fp16_arena) + mib(df_fp32_arena), mib(kv_arena),
+                     mib(sliding_pool_arena), mib(fmm_arena), mib(block_table_buf), mib(act_arena),
+                     mib(workspace_buf), mib(gu_tmp_buf), mib(osf_arena), mib(df_kv_arena), mib(df_act_arena),
+                     mib(penalty_buf), mib(batch_last_buf), static_cast<double>(prefix_budget_bytes) / 1048576.0,
+                     static_cast<double>(report.free_vram) / 1048576.0,
+                     static_cast<double>(report.total_vram) / 1048576.0);
     }
 
     void load_dflash2(const artifact::Reader& reader, PinnedHostBuffer& stage,
@@ -1665,7 +1699,7 @@ struct MuseGlimmerRunner::Impl {
         if (pos_end <= pos_begin) { return true; }
         const int lp_begin = pos_begin >> 6;
         const int lp_end   = (pos_end - 1) >> 6;
-        if (lp_end >= pool_pages) {
+        if (lp_end >= seq_pages) {
             throw std::invalid_argument("Sequence exceeds configured max_context");
         }
         bool dirty = false;
@@ -1690,7 +1724,7 @@ struct MuseGlimmerRunner::Impl {
         }
         if (dirty) {
             CUDA_CHECK(cudaMemcpyAsync(
-                d_block_tables + static_cast<std::int64_t>(slot_id) * pool_pages + lp_begin,
+                d_block_tables + static_cast<std::int64_t>(slot_id) * seq_pages + lp_begin,
                 sl.phys_pages.data() + lp_begin,
                 static_cast<std::size_t>(lp_end - lp_begin + 1) * sizeof(std::int32_t),
                 cudaMemcpyHostToDevice, device.stream));
@@ -2087,14 +2121,14 @@ struct MuseGlimmerRunner::Impl {
                 if (is_full) {
                     fkv_local = full_kv[Cfg::full_layer_index(l)];
                     fkv_local.block_table =
-                        d_block_tables + static_cast<std::int64_t>(h_slots[0]) * pool_pages;
+                        d_block_tables + static_cast<std::int64_t>(h_slots[0]) * seq_pages;
                     fkv = &fkv_local;
                 }
                 mg::nvfp4_linear(d_x_scaled, d_inv_sx, lw.attn_in, d_qkvg, num_tokens,
                                  workspace_buf->p, workspace_bytes, device.stream);
                 mg::fused_qknorm_rope_batched_paged_kv_append(
                     d_qkvg, num_tokens, d_pos, d_slot_ids, !is_full, Cfg::kRopeTheta, Cfg::kRmsEps,
-                    d_q, sp, fkv, d_block_tables, pool_pages, device.stream);
+                    d_q, sp, fkv, d_block_tables, seq_pages, device.stream);
                 if (is_full && single_fmm_dec) {
                     mg::nope_fmm2_decode_attention(d_q, d_qkvg, d_pos, 1, Cfg::kAttnScale, *fkv,
                                                    fmm_layers[Cfg::full_layer_index(l)], d_attn_out,
@@ -2104,7 +2138,7 @@ struct MuseGlimmerRunner::Impl {
                     mg::gqa16_attention_batched_paged_gated_prescale(
                         d_q, d_qkvg, num_tokens, d_pos, d_slot_ids,
                         is_full ? cap_full : cap_sliding, is_full ? 0 : Cfg::kSlidingWindow,
-                        Cfg::kAttnScale, sp, fkv, d_block_tables, pool_pages, d_attn_out, d_inv_sx,
+                        Cfg::kAttnScale, sp, fkv, d_block_tables, seq_pages, d_attn_out, d_inv_sx,
                         workspace_buf->p, workspace_bytes, device.stream,
                         opts.enable_exact_box_prune, eff_tps);
                 }
@@ -2375,7 +2409,7 @@ struct MuseGlimmerRunner::Impl {
                            StepTiming* timing, const half* vis_embeds_dev = nullptr,
                            const std::int32_t* vis_pos_dev = nullptr, int num_vis = 0,
                            int chunk_start_pos = -1, bool force_exact_full = false,
-                           bool use_fmm_decode = false) {
+                           bool use_fmm_decode = false, bool skip_last_layer_out = false) {
         const bool prof = (timing != nullptr && opts.profile_layers);
         auto mark_a     = [&]() {
             if (prof) CUDA_CHECK(cudaEventRecord(ev.a, device.stream));
@@ -2469,6 +2503,11 @@ struct MuseGlimmerRunner::Impl {
             mg::fused_qknorm_rope_kv_append(d_qkvg, num_tokens, d_pos, !is_full, Cfg::kRopeTheta,
                                             Cfg::kRmsEps, d_q, skv, fkv, device.stream);
             mark_b(timing->qknorm_ms);
+
+            // A prefill chunk that does not contain the prompt's last token never uses the last
+            // layer's output (no DFlash2 tap after layer 49, no logits): only its KV is needed.
+            // Its FMM-2 index catches up on the next chunk. Saves ~1/52 of the chunk's GEMMs.
+            if (skip_last_layer_out && l == Cfg::kLayers - 1) { break; }
 
             // GQA-16 Tensor-Core Attention + fused sigmoid gate + pow2 prescale
             const int max_kv_len = is_full ? max_kv_full : max_kv_sliding;
@@ -2695,7 +2734,7 @@ struct MuseGlimmerRunner::Impl {
     void run_layers(const std::int32_t* h_tokens, int num_tokens, int start_pos,
                     StepTiming* timing, const half* vis_embeds_dev = nullptr,
                     const std::int32_t* vis_pos_dev = nullptr, int num_vis = 0,
-                    bool force_exact_full = false) {
+                    bool force_exact_full = false, bool skip_last_layer_out = false) {
         if (start_pos + num_tokens > opts.max_context) {
             throw std::invalid_argument("Sequence exceeds configured max_context");
         }
@@ -2711,7 +2750,8 @@ struct MuseGlimmerRunner::Impl {
         const int max_kv_full    = end_pos;
         const int max_kv_sliding = std::min(end_pos, Cfg::kSlidingWindow);
         run_layers_device(num_tokens, max_kv_full, max_kv_sliding, timing, vis_embeds_dev,
-                          vis_pos_dev, num_vis, start_pos, force_exact_full);
+                          vis_pos_dev, num_vis, start_pos, force_exact_full,
+                          /*use_fmm_decode=*/false, skip_last_layer_out);
     }
 
     static int lcp_len(const std::vector<std::int32_t>& a,
@@ -3068,6 +3108,7 @@ MuseGlimmerRunner::MuseGlimmerRunner(const std::filesystem::path& artifact_path,
 MuseGlimmerRunner::~MuseGlimmerRunner() = default;
 
 const LoadReport& MuseGlimmerRunner::load_report() const noexcept { return impl_->report; }
+int MuseGlimmerRunner::kv_pool_tokens() const noexcept { return impl_->pool_tokens; }
 const RunnerOptions& MuseGlimmerRunner::options() const noexcept { return impl_->opts; }
 const std::string& MuseGlimmerRunner::tokenizer_json() const noexcept { return impl_->tok_json; }
 const std::string& MuseGlimmerRunner::chat_template() const noexcept { return impl_->chat_tmpl; }
@@ -3110,7 +3151,7 @@ std::int32_t MuseGlimmerRunner::prefill(const std::vector<std::int32_t>& tokens,
         const int chunk_pos0 = start_pos + off;
         const int chunk_pos1 = chunk_pos0 + last_len;
         impl_->run_layers(tokens.data() + off, last_len, chunk_pos0, timing, nullptr, nullptr, 0,
-                          false);
+                          false, /*skip_last_layer_out=*/off + last_len < n);
         if (impl_->dflash_loaded && chunk_pos1 > df_start) {
             const int take_begin = std::max(chunk_pos0, df_start);
             const int tap_base   = chunk_pos1 - std::min(last_len, DfCfg::kSlidingWindow);
@@ -3453,13 +3494,16 @@ VisionPrefillResult MuseGlimmerRunner::prefill_multimodal_cached(
                 const half* vis_slice = static_cast<const half*>(d_all_vis_embeds->p) +
                                         static_cast<std::size_t>(first_vi) * Cfg::kHidden;
                 impl_->run_layers(tokens.data() + chunk_pos0, last_len, chunk_pos0, timing,
-                                  vis_slice, static_cast<const std::int32_t*>(d_lpos.p), cnt);
+                                  vis_slice, static_cast<const std::int32_t*>(d_lpos.p), cnt,
+                                  false, /*skip_last_layer_out=*/off + last_len < delta_n);
                 CUDA_CHECK(cudaStreamSynchronize(impl_->device.stream));
             } else {
-                impl_->run_layers(tokens.data() + chunk_pos0, last_len, chunk_pos0, timing);
+                impl_->run_layers(tokens.data() + chunk_pos0, last_len, chunk_pos0, timing,
+                                  nullptr, nullptr, 0, false, off + last_len < delta_n);
             }
         } else {
-            impl_->run_layers(tokens.data() + chunk_pos0, last_len, chunk_pos0, timing);
+            impl_->run_layers(tokens.data() + chunk_pos0, last_len, chunk_pos0, timing, nullptr,
+                              nullptr, 0, false, off + last_len < delta_n);
         }
 
         if (impl_->dflash_loaded && chunk_pos1 > df_start) {
@@ -3605,6 +3649,20 @@ std::vector<std::int32_t> MuseGlimmerRunner::verify_step(const std::vector<std::
 }
 
 bool MuseGlimmerRunner::has_dflash2() const noexcept { return impl_->dflash_loaded; }
+
+void MuseGlimmerRunner::set_decode_page_budget(int pages, float radius_weight) {
+    auto& d = *impl_;
+    CUDA_CHECK(cudaStreamSynchronize(d.device.stream));
+    mg::set_decode_exact_page_budget(pages);
+    mg::set_decode_screen_radius(radius_weight);
+    for (auto* cache : {&d.graph_cache, &d.batch_decode_graph_cache}) {
+        for (auto& [k, exec] : *cache) {
+            if (exec) { cudaGraphExecDestroy(exec); }
+        }
+        cache->clear();
+    }
+    d.fmm_graph_indexed_end = -1;
+}
 
 SpecDecodeStats MuseGlimmerRunner::generate_speculative(
     const std::vector<std::int32_t>& prompt_tokens, std::int32_t first_token, int max_new_tokens,
@@ -4789,12 +4847,30 @@ int MuseGlimmerRunner::batch_open_slot(const std::vector<std::int32_t>& tokens,
         // Keep at least 1 uncached token so prefill computes fresh next_token & last_x cleanly!
         int cap_pages = std::min(max_match_pages, (prompt_n - 1) / 64);
         int chosen    = 0;
+        // A snapshot without DFlash2 state leaves the slot unable to draft for the whole request
+        // unless the prefill re-covers the drafter's last-2048-token window. Prefer a snapshot
+        // that has DFlash2 state or ends before that window; keep a DFlash-less one only when it
+        // saves a long prefill (>= 8192 tokens), where re-prefilling would cost more.
+        const bool want_df     = d.dflash_loaded && slot_id < d.max_df_slots;
+        const int df_start_tok = std::max(0, prompt_n - DfCfg::kSlidingWindow);
+        int fallback_pg        = 0;
         for (int pg = cap_pages; pg >= 1; --pg) {
             auto sit = d.sliding_snaps.find(matched_keys[pg - 1].chain_hash);
-            if (sit != d.sliding_snaps.end()) {
+            if (sit == d.sliding_snaps.end()) { continue; }
+            if (!want_df || sit->second.has_dflash || pg * 64 <= df_start_tok) {
                 chosen = pg;
-                d.restore_sliding_snap(sit->second, slot_id, df_synced);
                 break;
+            }
+            if (fallback_pg == 0) { fallback_pg = pg; }
+        }
+        if (fallback_pg > chosen && fallback_pg * 64 - chosen * 64 >= 8192) { chosen = fallback_pg; }
+        if (chosen > 0) {
+            try {
+                d.restore_sliding_snap(
+                    d.sliding_snaps.at(matched_keys[chosen - 1].chain_hash), slot_id, df_synced);
+            } catch (...) {
+                for (int pg = 0; pg < max_match_pages; ++pg) { d.radix_pool.unpin(matched_pages[pg]); }
+                throw;
             }
         }
         // Unpin any matched pages beyond `chosen`
@@ -4815,12 +4891,17 @@ int MuseGlimmerRunner::batch_open_slot(const std::vector<std::int32_t>& tokens,
         return -1;
     }
 
+    // The FMM-2 index describes the previous request's context: a new request in the same slot
+    // must rebuild it (its cached prefix may come from a different conversation).
+    if (d.fmm_owner_slot == slot_id) { d.fmm_owner_slot = -1; }
+
     auto& sl              = d.batch_slots[slot_id];
     sl                    = Impl::BatchSlot{};
     sl.in_use             = true;
     sl.allow_prefix_reuse = allow_prefix_reuse;
     sl.prompt_len         = prompt_n;
     sl.prefilled_len      = cached_toks;
+    sl.last_snap_pos      = cached_toks;
     sl.seq_len            = cached_toks;
     sl.dflash_synced      = df_synced || (cached_toks == 0 && d.dflash_loaded && slot_id < d.max_df_slots);
     sl.tokens             = tokens;
@@ -4828,15 +4909,18 @@ int MuseGlimmerRunner::batch_open_slot(const std::vector<std::int32_t>& tokens,
     sl.phys_pages         = std::move(matched_pages);
     sl.all_vis_positions  = std::move(all_vis_positions);
 
+    // From here on the slot owns pinned pages: any failure must release it, or the slot leaks.
+    double vis_ms = 0.0;
+    try {
+
     if (cached_pages > 0) {
         CUDA_CHECK(cudaMemcpyAsync(
-            d.d_block_tables + static_cast<std::int64_t>(slot_id) * d.pool_pages,
+            d.d_block_tables + static_cast<std::int64_t>(slot_id) * d.seq_pages,
             sl.phys_pages.data(), static_cast<std::size_t>(cached_pages) * sizeof(std::int32_t),
             cudaMemcpyHostToDevice, d.device.stream));
     }
 
     // 2. Encode ONLY images whose `<|patch|>` tokens overlap [cached_toks, prompt_n) via Vision + LRU!
-    double vis_ms = 0.0;
     if (expected_vis_tokens > 0 && sl.all_vis_positions.back() >= cached_toks) {
         const std::size_t vis_bytes =
             static_cast<std::size_t>(expected_vis_tokens) * Cfg::kHidden * sizeof(half);
@@ -4852,6 +4936,13 @@ int MuseGlimmerRunner::batch_open_slot(const std::vector<std::int32_t>& tokens,
             }
             tok_cursor += n_merged;
         }
+    }
+    } catch (...) {
+        try {
+            batch_close_slot(slot_id, false);
+        } catch (...) {
+        }
+        throw;
     }
 
     if (cached_toks > 0) {
@@ -4929,6 +5020,8 @@ bool MuseGlimmerRunner::batch_prefill_chunk(int slot_id, int max_chunk_tokens,
     }
     const int chunk_pos0 = sl.prefilled_len;
     const int chunk_pos1 = chunk_pos0 + chunk_len;
+    // Only the chunk holding the prompt's last token needs the last layer's output.
+    const bool skip_last_out = chunk_pos1 < sl.prompt_len;
 
     // Ensure exclusive physical pages for [chunk_pos0, chunk_pos1)
     if (!d.ensure_slot_pages_writable(sl, slot_id, chunk_pos0, chunk_pos1)) {
@@ -4937,7 +5030,7 @@ bool MuseGlimmerRunner::batch_prefill_chunk(int slot_id, int max_chunk_tokens,
 
     // Bind slot's block_table to full_kv[0..12] and sync sliding ring into shared prefill ring
     const std::int32_t* slot_bt =
-        d.d_block_tables + static_cast<std::int64_t>(slot_id) * d.pool_pages;
+        d.d_block_tables + static_cast<std::int64_t>(slot_id) * d.seq_pages;
     for (int f = 0; f < Cfg::kFullLayers; ++f) { d.full_kv[f].block_table = slot_bt; }
     if (chunk_pos0 > 0) { d.sync_slot_sliding_with_prefill(slot_id, chunk_pos0, /*to_prefill=*/true); }
 
@@ -4976,15 +5069,15 @@ bool MuseGlimmerRunner::batch_prefill_chunk(int slot_id, int max_chunk_tokens,
                         static_cast<std::size_t>(first_vi) * Cfg::kHidden;
             vis_pos = static_cast<const std::int32_t*>(lp_ptr);
             d.run_layers(sl.tokens.data() + chunk_pos0, chunk_len, chunk_pos0, nullptr, vis_slice,
-                         vis_pos, vis_cnt, force_exact);
+                         vis_pos, vis_cnt, force_exact, skip_last_out);
             CUDA_CHECK(cudaStreamSynchronize(d.device.stream));
         } else {
             d.run_layers(sl.tokens.data() + chunk_pos0, chunk_len, chunk_pos0, nullptr, nullptr,
-                         nullptr, 0, force_exact);
+                         nullptr, 0, force_exact, skip_last_out);
         }
     } else {
         d.run_layers(sl.tokens.data() + chunk_pos0, chunk_len, chunk_pos0, nullptr, nullptr,
-                     nullptr, 0, force_exact);
+                     nullptr, 0, force_exact, skip_last_out);
     }
 
     // Copy updated sliding window back into slot's compact sliding ring
@@ -5009,11 +5102,19 @@ bool MuseGlimmerRunner::batch_prefill_chunk(int slot_id, int max_chunk_tokens,
 
     // Commit exact 64-tok Radix pages + Sliding Boundary Snapshot at `turn_aligned` (shared
     // system/document boundary!) AND at `aligned_prompt`!
+    // Periodic checkpoints inside long prompts: requests that share a long document but differ
+    // after it (same document, different question) otherwise found no resumable snapshot and
+    // re-prefilled the whole document. Full KV pages are kept anyway; a checkpoint adds one
+    // sliding-window snapshot (~78 MiB, LRU within the prefix-cache budget).
+    constexpr int kPeriodicSnapTokens = 16384;
+    const bool periodic_snap = (chunk_pos1 % 64) == 0 && chunk_pos1 < sl.prompt_len &&
+                               chunk_pos1 - sl.last_snap_pos >= kPeriodicSnapTokens;
     if (commit_prompt_prefix && sl.allow_prefix_reuse &&
         ((turn_aligned >= 64 && chunk_pos1 == turn_aligned) ||
-         (aligned_prompt >= 64 && chunk_pos1 == aligned_prompt))) {
+         (aligned_prompt >= 64 && chunk_pos1 == aligned_prompt) || periodic_snap)) {
+        sl.last_snap_pos = chunk_pos1;
         const int full_pages = chunk_pos1 / 64;
-        d.radix_pool.commit_sequence_pages(sl.tokens, sl.img_hashes, sl.phys_pages);
+        d.radix_pool.commit_sequence_pages(sl.tokens, sl.img_hashes, sl.phys_pages, chunk_pos1);
         std::uint64_t ph = 0ULL;
         for (int pg = 0; pg < full_pages; ++pg) {
             ph = make_radix_block_key(ph, sl.tokens.data() + pg * 64,
@@ -5154,6 +5255,17 @@ void MuseGlimmerRunner::batch_dflash2_step(const std::vector<int>& slot_ids,
         throw std::invalid_argument("batch_dflash2_step: invalid batch size or DFlash2 not loaded");
     }
     int eff_k = std::max(1, std::min(draft_k, (16 / B) - 1));
+    // A round writes KV at seq_len .. seq_len + eff_k: never past the KV pool's end (the caller
+    // guarantees at least 2 free positions per slot), or ensure_slot_pages_writable would throw.
+    int min_room = d.seq_pages * 64;
+    for (int i = 0; i < B; ++i) {
+        min_room = std::min(min_room,
+                            d.seq_pages * 64 - d.batch_slots.at(static_cast<std::size_t>(slot_ids[i])).seq_len);
+    }
+    if (min_room < 2) {
+        throw std::invalid_argument("batch_dflash2_step: no room left in the context");
+    }
+    eff_k     = std::min(eff_k, min_room - 1);
     int W     = eff_k + 1; // verify width per slot
     int tot_T = B * W;     // <= 16 -> ONE shared Tensor-Core target forward pass!
 
@@ -5208,7 +5320,7 @@ void MuseGlimmerRunner::batch_dflash2_step(const std::vector<int>& slot_ids,
                 }
             }
             if (best_end > 0) {
-                const int avail = std::min(15, n - best_end);
+                const int avail = std::min({15, n - best_end, min_room - 1});
                 if (avail >= eff_k) {
                     eff_k = avail;
                     W     = eff_k + 1;
@@ -5249,7 +5361,16 @@ void MuseGlimmerRunner::batch_dflash2_step(const std::vector<int>& slot_ids,
         const auto& so = sample_opts[i];
         if (so.presence_penalty != 0.0f || so.frequency_penalty != 0.0f) {
             any_penalties = true;
-            if (sl.gen_counts.empty()) { update_slot_penalty(sid, sl, anchor_tokens[i], so); }
+            // Catch up on every generated token not yet counted: tokens emitted by plain batched
+            // decode rounds (pushed to sl.tokens) and the current anchor.
+            const int in_kv_gen = std::max(0, static_cast<int>(sl.tokens.size()) - sl.prompt_len);
+            for (int g = sl.pen_counted; g <= in_kv_gen; ++g) {
+                const std::int32_t tok =
+                    (g < in_kv_gen) ? sl.tokens[static_cast<std::size_t>(sl.prompt_len + g)]
+                                    : anchor_tokens[i];
+                update_slot_penalty(sid, sl, tok, so);
+            }
+            sl.pen_counted = std::max(sl.pen_counted, in_kv_gen + 1);
         }
         if (!d.ensure_slot_pages_writable(sl, sid, sl.seq_len, sl.seq_len + W)) {
             throw std::runtime_error("batch_dflash2_step: paged KV pool exhausted");
@@ -5473,6 +5594,7 @@ void MuseGlimmerRunner::batch_dflash2_step(const std::vector<int>& slot_ids,
             for (std::int32_t tok : out.accepted_tokens) {
                 update_slot_penalty(sid, sl, tok, so);
             }
+            sl.pen_counted += static_cast<int>(out.accepted_tokens.size());
         }
     }
 
@@ -5488,7 +5610,7 @@ void MuseGlimmerRunner::batch_close_slot(int slot_id, bool commit_prefix) {
     // Commit all complete 64-tok pages to CoW Radix tree + save Sliding Boundary Snapshot!
     if (commit_prefix && sl.allow_prefix_reuse && sl.seq_len >= 64) {
         const int full_pages = sl.seq_len / 64;
-        d.radix_pool.commit_sequence_pages(sl.tokens, sl.img_hashes, sl.phys_pages);
+        d.radix_pool.commit_sequence_pages(sl.tokens, sl.img_hashes, sl.phys_pages, sl.seq_len);
         // Save sliding boundary snapshot if seq_len == full_pages * 64, OR if prompt had >= 64
         // tokens and we are within 63 tokens of a boundary (re-save at exact seq_len when aligned)
         if ((sl.seq_len % 64) == 0) {

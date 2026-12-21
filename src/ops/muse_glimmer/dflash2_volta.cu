@@ -1400,6 +1400,24 @@ __device__ __forceinline__ void insert_top16(float* s, int* id, float val, int i
     id[p] = idx;
 }
 
+// Same sorted-insert result as insert_top16, but fully unrolled with static indices so the list
+// stays in registers (insert_top16's dynamic shift index forces local memory).
+__device__ __forceinline__ void insert_top16_reg(float (&s)[kDfTopK], int (&id)[kDfTopK], float val,
+                                                 int idx) {
+    if (!cand_better(val, idx, s[kDfTopK - 1], id[kDfTopK - 1])) { return; }
+#pragma unroll
+    for (int i = 0; i < kDfTopK; ++i) {
+        if (cand_better(val, idx, s[i], id[i])) {
+            const float ts = s[i];
+            const int ti   = id[i];
+            s[i]           = val;
+            id[i]          = idx;
+            val            = ts;
+            idx            = ti;
+        }
+    }
+}
+
 __global__ void dflash2_topk16_f16_kernel(const half* __restrict__ raw_logits, int padded_vocab,
                                           int valid_vocab, float output_multiplier,
                                           std::int32_t* __restrict__ out_ids,
@@ -1492,6 +1510,191 @@ __global__ void dflash2_topk16_f16_kernel(const half* __restrict__ raw_logits, i
         __syncthreads();
     }
 }
+
+// Two-stage exact top-16 (same comparator `cand_better`, so the selected ids, order and scores
+// are identical to dflash2_topk16_f16_kernel): stage 1 = top-16 of each vocab slice
+// (grid: slices x rows, all SMs busy), stage 2 = top-16 of the slices' candidates per row.
+__global__ void dflash2_topk16_slices_kernel(const half* __restrict__ raw_logits, int padded_vocab,
+                                             int valid_vocab, int n_slices,
+                                             std::int32_t* __restrict__ part_ids,
+                                             float* __restrict__ part_scores) {
+    __shared__ float s_sc[256 * kDfTopK];
+    __shared__ int s_id[256 * kDfTopK];
+
+    const int slice = static_cast<int>(blockIdx.x);
+    const int row   = static_cast<int>(blockIdx.y);
+    const int tid   = static_cast<int>(threadIdx.x);
+    const half* src = raw_logits + static_cast<std::int64_t>(row) * padded_vocab;
+    const int per   = (valid_vocab + n_slices - 1) / n_slices;
+    const int v0    = slice * per;
+    const int v1    = min(valid_vocab, v0 + per);
+
+    float ls[kDfTopK];
+    int ld[kDfTopK];
+#pragma unroll
+    for (int i = 0; i < kDfTopK; ++i) {
+        ls[i] = -FLT_MAX;
+        ld[i] = 0x7fffffff;
+    }
+    for (int v = v0 + tid; v < v1; v += 256) { insert_top16_reg(ls, ld, __half2float(src[v]), v); }
+#pragma unroll
+    for (int i = 0; i < kDfTopK; ++i) {
+        s_sc[i * 256 + tid] = ls[i]; // conflict-free; the merge scans all entries in any order
+        s_id[i * 256 + tid] = ld[i];
+    }
+    __syncthreads();
+
+    const int col                  = row * n_slices + slice;
+    std::int32_t* out_ids          = part_ids;
+    float* out_scores              = part_scores;
+    const float output_multiplier  = 1.0f;
+    // Parallel 16-round warp-reduced argmax over 256*16 = 4096 entries (256 threads in parallel!)
+    __shared__ float w_best_s[8];
+    __shared__ int w_best_i[8];
+    __shared__ int w_best_e[8];
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    for (int round = 0; round < kDfTopK; ++round) {
+        float bs = -FLT_MAX;
+        int bi   = 0x7fffffff;
+        int be   = -1;
+        for (int e = tid; e < 256 * kDfTopK; e += 256) {
+            const float sc = s_sc[e];
+            const int id   = s_id[e];
+            if (cand_better(sc, id, bs, bi)) {
+                bs = sc;
+                bi = id;
+                be = e;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float os = __shfl_xor_sync(0xffffffffu, bs, off);
+            const int oi   = __shfl_xor_sync(0xffffffffu, bi, off);
+            const int oe   = __shfl_xor_sync(0xffffffffu, be, off);
+            if (cand_better(os, oi, bs, bi)) {
+                bs = os;
+                bi = oi;
+                be = oe;
+            }
+        }
+        if (lane == 0) {
+            w_best_s[warp] = bs;
+            w_best_i[warp] = bi;
+            w_best_e[warp] = be;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            bs = (lane < 8) ? w_best_s[lane] : -FLT_MAX;
+            bi = (lane < 8) ? w_best_i[lane] : 0x7fffffff;
+            be = (lane < 8) ? w_best_e[lane] : -1;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float os = __shfl_xor_sync(0xffffffffu, bs, off);
+                const int oi   = __shfl_xor_sync(0xffffffffu, bi, off);
+                const int oe   = __shfl_xor_sync(0xffffffffu, be, off);
+                if (cand_better(os, oi, bs, bi)) {
+                    bs = os;
+                    bi = oi;
+                    be = oe;
+                }
+            }
+            if (lane == 0) {
+                out_ids[static_cast<std::int64_t>(col) * kDfTopK + round]    = bi;
+                out_scores[static_cast<std::int64_t>(col) * kDfTopK + round] = bs * output_multiplier;
+                if (be >= 0) { s_sc[be] = -FLT_MAX; }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+
+__global__ void dflash2_topk16_merge_kernel(const std::int32_t* __restrict__ part_ids,
+                                            const float* __restrict__ part_scores, int n_slices,
+                                            float output_multiplier,
+                                            std::int32_t* __restrict__ out_ids,
+                                            float* __restrict__ out_scores) {
+    __shared__ float s_sc[256 * kDfTopK];
+    __shared__ int s_id[256 * kDfTopK];
+
+    const int col = static_cast<int>(blockIdx.x);
+    const int tid = static_cast<int>(threadIdx.x);
+    const int n   = n_slices * kDfTopK; // <= 256 * kDfTopK
+    for (int e = tid; e < 256 * kDfTopK; e += 256) {
+        if (e < n) {
+            s_sc[e] = part_scores[static_cast<std::int64_t>(col) * n + e];
+            s_id[e] = part_ids[static_cast<std::int64_t>(col) * n + e];
+        } else {
+            s_sc[e] = -FLT_MAX;
+            s_id[e] = 0x7fffffff;
+        }
+    }
+    __syncthreads();
+
+    // Parallel 16-round warp-reduced argmax over 256*16 = 4096 entries (256 threads in parallel!)
+    __shared__ float w_best_s[8];
+    __shared__ int w_best_i[8];
+    __shared__ int w_best_e[8];
+
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    for (int round = 0; round < kDfTopK; ++round) {
+        float bs = -FLT_MAX;
+        int bi   = 0x7fffffff;
+        int be   = -1;
+        for (int e = tid; e < 256 * kDfTopK; e += 256) {
+            const float sc = s_sc[e];
+            const int id   = s_id[e];
+            if (cand_better(sc, id, bs, bi)) {
+                bs = sc;
+                bi = id;
+                be = e;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float os = __shfl_xor_sync(0xffffffffu, bs, off);
+            const int oi   = __shfl_xor_sync(0xffffffffu, bi, off);
+            const int oe   = __shfl_xor_sync(0xffffffffu, be, off);
+            if (cand_better(os, oi, bs, bi)) {
+                bs = os;
+                bi = oi;
+                be = oe;
+            }
+        }
+        if (lane == 0) {
+            w_best_s[warp] = bs;
+            w_best_i[warp] = bi;
+            w_best_e[warp] = be;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            bs = (lane < 8) ? w_best_s[lane] : -FLT_MAX;
+            bi = (lane < 8) ? w_best_i[lane] : 0x7fffffff;
+            be = (lane < 8) ? w_best_e[lane] : -1;
+#pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                const float os = __shfl_xor_sync(0xffffffffu, bs, off);
+                const int oi   = __shfl_xor_sync(0xffffffffu, bi, off);
+                const int oe   = __shfl_xor_sync(0xffffffffu, be, off);
+                if (cand_better(os, oi, bs, bi)) {
+                    bs = os;
+                    bi = oi;
+                    be = oe;
+                }
+            }
+            if (lane == 0) {
+                out_ids[static_cast<std::int64_t>(col) * kDfTopK + round]    = bi;
+                out_scores[static_cast<std::int64_t>(col) * kDfTopK + round] = bs * output_multiplier;
+                if (be >= 0) { s_sc[be] = -FLT_MAX; }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 
 __global__ void __launch_bounds__(512)
 dflash2_selector_walk_fp16_kernel(const std::int32_t* __restrict__ cand_ids,
@@ -1883,8 +2086,20 @@ void dflash2_lm_head_topk16(const half* x_scaled, const float* inv_sx, const Nvf
     }
     auto* raw_f16 = static_cast<half*>(workspace);
     nvfp4_linear(x_scaled, inv_sx, head, raw_f16, num_drafts, nullptr, 0, stream);
-    dflash2_topk16_f16_kernel<<<num_drafts, 256, 0, stream>>>(
-        raw_f16, head.n, valid_vocab, output_multiplier, top_ids, top_scores);
+    constexpr int kSlices = 32;
+    const std::size_t raw_aligned = (raw_bytes + 255) & ~std::size_t(255);
+    const std::size_t part_elems  = static_cast<std::size_t>(num_drafts) * kSlices * kDfTopK;
+    if (raw_aligned + part_elems * (sizeof(float) + sizeof(std::int32_t)) <= workspace_bytes) {
+        auto* part_scores = reinterpret_cast<float*>(static_cast<std::uint8_t*>(workspace) + raw_aligned);
+        auto* part_ids    = reinterpret_cast<std::int32_t*>(part_scores + part_elems);
+        dflash2_topk16_slices_kernel<<<dim3(kSlices, num_drafts), 256, 0, stream>>>(
+            raw_f16, head.n, valid_vocab, kSlices, part_ids, part_scores);
+        dflash2_topk16_merge_kernel<<<num_drafts, 256, 0, stream>>>(
+            part_ids, part_scores, kSlices, output_multiplier, top_ids, top_scores);
+    } else {
+        dflash2_topk16_f16_kernel<<<num_drafts, 256, 0, stream>>>(
+            raw_f16, head.n, valid_vocab, output_multiplier, top_ids, top_scores);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

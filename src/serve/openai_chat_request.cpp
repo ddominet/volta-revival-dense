@@ -834,6 +834,17 @@ TemplateOptions parse_template_options(const Json& body) {
     return output;
 }
 
+// Per-request thinking budget (the Anthropic route's thinking.budget_tokens; vLLM-style top-level
+// field). Without it, --default-thinking-budget applies to every OpenAI chat request.
+void parse_thinking_budget(const Json& body, GenerationRequest& output) {
+    if (!body.contains("thinking_budget") || body.at("thinking_budget").is_null()) { return; }
+    const std::optional<int> budget = optional_int(body, "thinking_budget");
+    if (!budget || *budget < 1) {
+        bad_request("thinking_budget must be a positive integer", "thinking_budget");
+    }
+    output.thinking_budget = static_cast<std::uint32_t>(*budget);
+}
+
 void parse_reasoning_effort(const Json& body, GenerationRequest& output) {
     if (!body.contains("reasoning_effort") || body.at("reasoning_effort").is_null()) { return; }
     if (!body.at("reasoning_effort").is_string()) {
@@ -909,6 +920,7 @@ OpenAIChatRequest parse_chat_completion_request(const Json& body, const RequestL
     parse_response_observations(body, output);
     parse_output_limit(body, limits, output);
     parse_reasoning_effort(body, output.generation);
+    parse_thinking_budget(body, output.generation);
     const TemplateOptions template_options = parse_template_options(body);
     output.generation.enable_thinking      = template_options.enable_thinking;
     output.generation.preserve_thinking    = template_options.preserve_thinking;

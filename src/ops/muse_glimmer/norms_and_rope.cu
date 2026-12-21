@@ -684,6 +684,10 @@ __global__ void update_full_kv_boxes_kernel(int full_kv_mode, const half* __rest
     const int blk     = blk0 + static_cast<int>(blockIdx.x);
     if (blk >= blk_end) { return; }
 
+    // Blocks at/after max_ctx hold no KV (the append kernel skips them): never resolve their
+    // block-table entry or write a [+inf, -inf] box into whatever page it maps to.
+    if (blk * 64 >= max_ctx) { return; }
+
     const int head     = static_cast<int>(blockIdx.y); // 0..1
     const int d        = static_cast<int>(threadIdx.x); // 0..127
     const int phys_blk = resolve_kv_phys_page(blk, block_table);

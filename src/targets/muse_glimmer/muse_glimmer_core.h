@@ -5,6 +5,7 @@
 #include "targets/muse_glimmer/muse_glimmer_engine.h"
 #include "targets/muse_glimmer/muse_glimmer_frontend.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -81,11 +82,16 @@ private:
     MuseGlimmerInstance& instance_;
     mutable std::mutex mu_;
     RuntimeStats stats_;
+    // Live lane counts published by the batch worker for /status and the throughput log. Atomics so
+    // a reader never waits on mu_, which the single-slot path holds for a whole request.
+    std::atomic<std::uint32_t> live_running_{0};
+    std::atomic<std::uint32_t> live_prefilling_{0};
+    std::atomic<std::uint32_t> live_decoding_{0};
 
     // Continuous-batching scheduler state (active when max_batch_slots() > 1)
     bool use_batch_worker_ = false;
     bool stop_worker_      = false;
-    std::mutex q_mu_;
+    mutable std::mutex q_mu_;
     std::condition_variable q_cv_;
     std::deque<std::shared_ptr<PendingRequest>> pending_;
     std::thread worker_;

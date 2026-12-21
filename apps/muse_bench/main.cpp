@@ -1,5 +1,6 @@
 #include "targets/muse_glimmer/muse_glimmer_engine.h"
 #include "targets/muse_glimmer/muse_glimmer_frontend.h"
+#include "longctx_eval.h"
 
 #include <nlohmann/json.hpp>
 
@@ -181,6 +182,15 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    if (std::string(argv[1]) == "--kld-compare" && argc >= 4) {
+        try {
+            return longctx::compare(argv[2], argv[3]);
+        } catch (const std::exception& e) {
+            std::cerr << "ERROR: " << e.what() << "\n";
+            return 1;
+        }
+    }
+
     const std::string model_path = argv[1];
     RunnerOptions opts;
     SpecDecodeOptions spec_opts;
@@ -197,6 +207,9 @@ int main(int argc, char** argv) {
     bool analyze_mlp  = false;
     bool ppl_from_text = false;
     int needle_len     = 0;
+    std::string longctx_corpus;
+    std::string longctx_out = "longctx.bin";
+    int longctx_n           = 64;
     std::vector<int> sweep_ks;
     std::string ppl_file;
     std::string text_file;
@@ -291,6 +304,12 @@ int main(int argc, char** argv) {
             opts.osf_min_layer = std::stoi(argv[++i]);
         } else if (a == "--needle-test" && i + 1 < argc) {
             needle_len = std::stoi(argv[++i]);
+        } else if (a == "--longctx-eval" && i + 1 < argc) {
+            longctx_corpus = argv[++i];
+        } else if (a == "--longctx-out" && i + 1 < argc) {
+            longctx_out = argv[++i];
+        } else if (a == "--longctx-n" && i + 1 < argc) {
+            longctx_n = std::stoi(argv[++i]);
         }
     }
 
@@ -310,6 +329,33 @@ int main(int argc, char** argv) {
 
         SimpleVocab vocab;
         vocab.load(runner.tokenizer_json());
+
+        if (!longctx_corpus.empty()) {
+            ninfer::targets::muse_glimmer::MuseGlimmerFrontend lfe(runner.tokenizer_json());
+            const auto corpus = longctx::load_or_encode(longctx_corpus, lfe);
+            std::cout << "[LONGCTX] corpus tokens=" << corpus.size()
+                      << " budget_pages_env=" << (std::getenv("NINFER_MUSE_DECODE_EXACT_PAGES")
+                                                       ? std::getenv("NINFER_MUSE_DECODE_EXACT_PAGES")
+                                                       : "default")
+                      << std::endl;
+            // LONGCTX_BUDGETS="1024,2048:0.5,0" -> (pages[:radius_weight]) per replay; dense last.
+            std::vector<std::pair<int, float>> budgets = {{1024, 1.0f}, {0, 1.0f}};
+            if (const char* eb = std::getenv("LONGCTX_BUDGETS")) {
+                budgets.clear();
+                std::stringstream bs(eb);
+                std::string item;
+                while (std::getline(bs, item, ',')) {
+                    if (item.empty()) { continue; }
+                    const auto colon = item.find(':');
+                    const int pages  = std::stoi(item.substr(0, colon));
+                    const float rw =
+                        (colon == std::string::npos) ? 1.0f : std::stof(item.substr(colon + 1));
+                    budgets.emplace_back(pages, rw);
+                }
+            }
+            return longctx::run_eval(runner, corpus, opts.max_context, longctx_out, longctx_n,
+                                     budgets);
+        }
 
         if (!text_file.empty()) {
             std::ifstream tf(text_file);

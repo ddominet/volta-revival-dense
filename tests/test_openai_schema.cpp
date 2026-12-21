@@ -536,6 +536,16 @@ int test_reasoning_and_extensions() {
     body["chat_template_kwargs"]["enable_thinking"] = false;
     failures += check(api_error([&] { (void)parse(body); }).code == "conflicting_template_option",
                       "conflicting thinking aliases rejected");
+    body                    = base_request();
+    body["thinking_budget"] = 4096;
+    failures += check(parse(body).generation.thinking_budget == std::optional<std::uint32_t>{4096},
+                      "thinking_budget sets the per-request reasoning cap");
+    body["thinking_budget"] = nullptr;
+    failures += check(!parse(body).generation.thinking_budget.has_value(),
+                      "null thinking_budget keeps the server default");
+    body["thinking_budget"] = 0;
+    failures += check(api_error([&] { (void)parse(body); }).param == "thinking_budget",
+                      "a non-positive thinking_budget is rejected");
     body                         = base_request();
     body["chat_template_kwargs"] = Json{{"future", 1}};
     failures +=

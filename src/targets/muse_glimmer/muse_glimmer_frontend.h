@@ -128,6 +128,7 @@ public:
         return tool_diag_;
     }
     [[nodiscard]] std::uint32_t reasoning_tokens() const noexcept { return reasoning_tokens_; }
+    [[nodiscard]] bool in_reasoning() const noexcept { return state_ == State::InReasoning; }
 
 private:
     enum class State {

@@ -1,6 +1,10 @@
 #include "targets/muse_glimmer/muse_glimmer_core.h"
 
+#include <cstdio>
+#include <filesystem>
+
 #include <algorithm>
+#include <deque>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -248,7 +252,12 @@ void MuseGlimmerCore::worker_loop() {
         int prompt_len          = 0;
         bool allow_cache        = true;
         bool prefill_done       = false;
+        bool share_granted      = false; // got its up-front decode share (see --decode-share)
+        bool budget_closed      = false; // the thinking budget already forced the answer header
+        std::deque<TokenId> forced_tokens; // teacher-forced next tokens (thinking-budget close)
         bool finished           = false;
+        bool sink_failed        = false; // the client sink threw (e.g. disconnect): stop writing
+        std::exception_ptr error;        // delivered to this request's waiter at finalize
         TokenId next_input_tok  = -1;
         Clock::time_point t_req0;
         Clock::time_point t_pf0;
@@ -264,7 +273,59 @@ void MuseGlimmerCore::worker_loop() {
     std::vector<ActiveSession> active;
     active.reserve(static_cast<std::size_t>(max_slots));
 
+    // Thinking budget: when a stream's reasoning reaches its budget, the end of the reasoning
+    // message and the answer header are forced as its next tokens, so the model answers instead of
+    // thinking on (the generic engine does the same with its thinking control tokens).
+    const std::vector<TokenId> close_thinking =
+        frontend.encode("<|eom|><|start|>assistant to=user<|message|>", /*parse_special_tokens=*/true);
+
+    // Publishes how many admitted sessions are reading their prompt vs generating, so /status does
+    // not report "idle" through a multi-minute prefill.
+    const auto publish_live = [&]() {
+        std::uint32_t running = 0, prefilling = 0, decoding = 0;
+        for (const auto& a : active) {
+            if (a.finished) { continue; }
+            ++running;
+            if (a.prefill_done) { ++decoding; } else { ++prefilling; }
+        }
+        live_running_.store(running, std::memory_order_relaxed);
+        live_prefilling_.store(prefilling, std::memory_order_relaxed);
+        live_decoding_.store(decoding, std::memory_order_relaxed);
+    };
+
+    // Scheduler trace: `touch /tmp/muse-sched-trace` in the pod turns it on, removing the file
+    // turns it off (checked at most once a second). One stderr line per prefill chunk / round.
+    bool trace_on = false;
+    auto trace_checked = Clock::now() - std::chrono::seconds(2);
+    const auto refresh_trace = [&]() {
+        const auto now = Clock::now();
+        if (now - trace_checked >= std::chrono::seconds(1)) {
+            trace_checked = now;
+            std::error_code ec;
+            trace_on = std::filesystem::exists("/tmp/muse-sched-trace", ec);
+        }
+    };
+
+    // Any exception raised for one session (client sink write, engine step) must only fail that
+    // session: an exception escaping this worker thread would std::terminate the server.
+    auto fail_session = [&](ActiveSession& s, std::exception_ptr e, bool keep_cache) {
+        if (!s.error) { s.error = e; }
+        s.finished = true;
+        s.result.finish_reason = FinishReason::Cancelled;
+        if (!keep_cache) { s.allow_cache = false; }
+    };
+    auto sink_call = [&](ActiveSession& s, const auto& fn) {
+        if (s.req->sink == nullptr || s.sink_failed) { return; }
+        try {
+            fn(*s.req->sink);
+        } catch (...) {
+            s.sink_failed = true;
+            fail_session(s, std::current_exception(), /*keep_cache=*/true);
+        }
+    };
+
     auto emit_token = [&](ActiveSession& s, TokenId tok) -> bool {
+        if (s.finished) { return false; }
         if (s.req->cancellation.requested()) {
             s.result.finish_reason = FinishReason::Cancelled;
             s.finished             = true;
@@ -274,10 +335,10 @@ void MuseGlimmerCore::worker_loop() {
         s.token_counts[tok]++;
         s.deltas.clear();
         const bool eos_hit = s.decoder->push_token(tok, s.deltas);
-        if (s.req->sink != nullptr) {
-            for (auto& d : s.deltas) { s.req->sink->publish(std::move(d)); }
+        sink_call(s, [&](OutputSink& sink) {
+            for (auto& d : s.deltas) { sink.publish(std::move(d)); }
             if (s.req->observation.live_timings) {
-                s.req->sink->timing(GenerationTimingObservation{
+                sink.timing(GenerationTimingObservation{
                     .generated_tokens =
                         static_cast<std::uint32_t>(s.result.generated_token_ids.size()),
                     .prompt_elapsed_ns = static_cast<std::uint64_t>(s.pf_total_ms * 1.0e6),
@@ -285,7 +346,8 @@ void MuseGlimmerCore::worker_loop() {
                         std::chrono::duration<double, std::nano>(Clock::now() - s.t_gen0).count()),
                 });
             }
-        }
+        });
+        if (s.finished) { return false; }
         if (eos_hit || is_stop_token_id(tok, s.req->resolved.stop)) {
             s.result.finish_reason = FinishReason::StopToken;
             s.finished             = true;
@@ -299,6 +361,12 @@ void MuseGlimmerCore::worker_loop() {
                 s.finished                   = true;
                 return false;
             }
+        }
+        if (!s.budget_closed && s.forced_tokens.empty() && s.req->resolved.execution.thinking.budget &&
+            s.decoder->in_reasoning() &&
+            s.decoder->reasoning_tokens() >= *s.req->resolved.execution.thinking.budget) {
+            s.budget_closed = true;
+            s.forced_tokens.assign(close_thinking.begin(), close_thinking.end());
         }
         if (static_cast<int>(s.result.generated_token_ids.size()) >= s.effective_max_new) {
             const int max_new      = static_cast<int>(s.req->resolved.execution.requested_output_tokens);
@@ -314,9 +382,9 @@ void MuseGlimmerCore::worker_loop() {
         if (s.decoder != nullptr) {
             s.deltas.clear();
             s.decoder->finish(s.deltas);
-            if (s.req->sink != nullptr) {
-                for (auto& d : s.deltas) { s.req->sink->publish(std::move(d)); }
-            }
+            sink_call(s, [&](OutputSink& sink) {
+                for (auto& d : s.deltas) { sink.publish(std::move(d)); }
+            });
             s.result.content         = s.decoder->content();
             s.result.reasoning       = s.decoder->reasoning();
             s.result.tool_calls      = s.decoder->tool_calls();
@@ -324,7 +392,11 @@ void MuseGlimmerCore::worker_loop() {
             s.result.reasoning_tokens = s.decoder->reasoning_tokens();
         }
         if (s.slot_id >= 0) {
-            runner.batch_close_slot(s.slot_id, s.allow_cache);
+            try {
+                runner.batch_close_slot(s.slot_id, s.allow_cache && !s.error);
+            } catch (...) {
+                if (!s.error) { s.error = std::current_exception(); }
+            }
             s.slot_id = -1;
         }
         const auto now = Clock::now();
@@ -340,8 +412,24 @@ void MuseGlimmerCore::worker_loop() {
             stats_.committed_decode_tokens +=
                 static_cast<std::uint64_t>(s.result.generated_token_ids.size() - 1);
         }
-        s.req->promise.set_value(std::move(s.result));
+        if (s.error) {
+            s.req->promise.set_exception(s.error);
+        } else {
+            s.req->promise.set_value(std::move(s.result));
+        }
     };
+
+    // --decode-share P: after a long prefill chunk that paused live decoders, those decoders are
+    // owed P/(100-P) of the chunk's time as decode rounds before the next long chunk runs
+    // (same semantics as the generic engine core). 0 keeps one chunk per decode round.
+    const double share_pct =
+        static_cast<double>(std::min<std::uint32_t>(instance_.options.decode_share_percent, 90));
+    constexpr double kMaxDecodeCreditMs = 8000.0;
+    double decode_credit_ms             = 0.0;
+    // Measured cost of a long prefill token in the latest long chunk; a new stream's up-front
+    // share is sized from it (the next chunk it would otherwise wait behind is 4096 tokens).
+    double long_chunk_ms_per_tok = 0.0;
+    constexpr int kSharedSlice   = 4096;
 
     while (true) {
         // 1. Wait when completely idle
@@ -350,6 +438,30 @@ void MuseGlimmerCore::worker_loop() {
             if (active.empty() && pending_.empty()) {
                 q_cv_.wait(lk, [&]() { return stop_worker_ || !pending_.empty(); });
                 if (stop_worker_ && pending_.empty()) { break; }
+            }
+        }
+
+        // 1b. Fail queued requests whose admission deadline passed (they may wait here while all
+        //     slots are busy; the batched worker never enforced --pending-timeout-ms before).
+        {
+            std::vector<std::shared_ptr<PendingRequest>> expired;
+            {
+                std::lock_guard<std::mutex> lk(q_mu_);
+                const auto now = Clock::now();
+                for (auto it = pending_.begin(); it != pending_.end();) {
+                    if ((*it)->pending_deadline != Clock::time_point{} &&
+                        now >= (*it)->pending_deadline) {
+                        expired.push_back(std::move(*it));
+                        it = pending_.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            for (auto& r : expired) {
+                r->promise.set_exception(std::make_exception_ptr(ninfer::RequestError(
+                    ninfer::RequestErrorKind::QueueTimeout,
+                    "inference request expired while waiting for admission")));
             }
         }
 
@@ -371,12 +483,13 @@ void MuseGlimmerCore::worker_loop() {
                 req->promise.set_value(std::move(r));
                 continue;
             }
+            int sid = -1;
             try {
                 const bool allow_cache =
                     req->resolved.execution.allow_prefix_reuse && req->prepared.allow_prefix_identity;
                 BatchSlotInfo info;
-                const int sid = runner.batch_open_slot(req->prepared.token_ids, req->prepared.images,
-                                                       allow_cache, info);
+                sid = runner.batch_open_slot(req->prepared.token_ids, req->prepared.images,
+                                             allow_cache, info);
                 if (sid < 0) {
                     // Pool temporarily full -> put back at front and let active slots progress!
                     std::lock_guard<std::mutex> lk(q_mu_);
@@ -385,7 +498,7 @@ void MuseGlimmerCore::worker_loop() {
                 }
 
                 ActiveSession s;
-                s.req        = std::move(req);
+                s.req        = req; // keep `req` valid for the catch below
                 s.slot_id    = sid;
                 s.allow_cache = allow_cache;
                 s.prompt_len = static_cast<int>(s.req->prepared.token_ids.size());
@@ -430,11 +543,19 @@ void MuseGlimmerCore::worker_loop() {
                     });
                 }
                 active.push_back(std::move(s));
+                sid = -1; // owned by the active session now
             } catch (...) {
+                if (sid >= 0) {
+                    try {
+                        runner.batch_close_slot(sid, false);
+                    } catch (...) {
+                    }
+                }
                 req->promise.set_exception(std::current_exception());
             }
         }
 
+        publish_live();
         if (active.empty()) { continue; }
 
         // 3. Interleaved Chunked Prefill:
@@ -442,28 +563,91 @@ void MuseGlimmerCore::worker_loop() {
         //      drain them together so an entire B=2..8 agent burst enters full Batched DFlash2 on step 1!
         //    - For long prefills (> 512 uncached toks), interleave 1 chunk (4K) per decode round so
         //      live streaming decode latency stays ultra-low!
+        bool long_prefill_pending = false;
+        for (const auto& a : active) {
+            if (!a.prefill_done && !a.finished &&
+                a.prompt_len - static_cast<int>(a.result.reused_prompt_tokens) > 512) {
+                long_prefill_pending = true;
+            }
+        }
+        bool any_decoding = false;
+        for (const auto& a : active) {
+            if (a.prefill_done && !a.finished) { any_decoding = true; }
+        }
+        // Credit is owed to streams that were paused; it must not carry over to unrelated ones.
+        if (!long_prefill_pending || !any_decoding) { decode_credit_ms = 0.0; }
+        // A stream that just started decoding gets its share BEFORE the next long chunk. Paying it
+        // only after that chunk stalled every new stream for one whole chunk (2.4 s at 200K depth,
+        // longer near 1M) right after its first round, so short replies crawled at 3-40 tok/s.
+        if (long_prefill_pending && share_pct > 0.0 && long_chunk_ms_per_tok > 0.0) {
+            bool new_stream = false;
+            for (auto& a : active) {
+                if (a.prefill_done && !a.finished && !a.share_granted) {
+                    a.share_granted = true;
+                    new_stream      = true;
+                }
+            }
+            if (new_stream) {
+                const double upfront =
+                    long_chunk_ms_per_tok * kSharedSlice * share_pct / (100.0 - share_pct);
+                decode_credit_ms = std::min(kMaxDecodeCreditMs, std::max(decode_credit_ms, upfront));
+            }
+        }
         for (int pf_pass = 0; pf_pass < max_slots * 4; ++pf_pass) {
             bool has_decoding = false;
             int pf_idx        = -1;
+            int short_idx     = -1;
             for (int i = 0; i < static_cast<int>(active.size()); ++i) {
                 if (active[i].prefill_done && !active[i].finished) { has_decoding = true; }
-                if (!active[i].prefill_done && !active[i].finished && pf_idx < 0) { pf_idx = i; }
+                if (!active[i].prefill_done && !active[i].finished) {
+                    if (pf_idx < 0) { pf_idx = i; }
+                    const int unc = active[i].prompt_len -
+                                    static_cast<int>(active[i].result.reused_prompt_tokens);
+                    if (short_idx < 0 && unc <= 512) { short_idx = i; }
+                }
             }
+            // Short prompts (<= 512 uncached tokens) go first: they cost one small chunk and
+            // must not wait behind a long prompt's whole prefill.
+            if (short_idx >= 0) { pf_idx = short_idx; }
             if (pf_idx < 0) { break; }
             auto& s            = active[pf_idx];
             const int uncached = s.prompt_len - static_cast<int>(s.result.reused_prompt_tokens);
             const bool is_short_pf = (uncached <= 512);
             if (pf_pass > 0 && !is_short_pf) { break; }
+            if (!is_short_pf && has_decoding && share_pct > 0.0 && decode_credit_ms > 0.0) {
+                break; // decoders are still owed time from the previous long chunk
+            }
             if (s.req->cancellation.requested()) {
                 s.result.finish_reason = FinishReason::Cancelled;
                 s.finished             = true;
                 continue;
             }
             try {
-                const int slice = has_decoding ? 4096 : runner.options().prefill_chunk;
+                const int slice = has_decoding ? kSharedSlice : runner.options().prefill_chunk;
                 std::int32_t first_greedy = -1;
+                const auto t_chunk0       = Clock::now();
                 const bool done =
                     runner.batch_prefill_chunk(s.slot_id, slice, first_greedy, s.allow_cache);
+                refresh_trace();
+                if (trace_on) {
+                    std::fprintf(stderr, "SCHED chunk slot=%d slice=%d short=%d dec=%d ms=%.1f credit_before=%.1f\n",
+                                 s.slot_id, slice, is_short_pf ? 1 : 0, has_decoding ? 1 : 0,
+                                 std::chrono::duration<double, std::milli>(Clock::now() - t_chunk0).count(),
+                                 decode_credit_ms);
+                }
+                if (!is_short_pf && !done) {
+                    // A non-final chunk processed exactly `slice` tokens (the final one may be short).
+                    const double ms =
+                        std::chrono::duration<double, std::milli>(Clock::now() - t_chunk0).count();
+                    long_chunk_ms_per_tok = ms / static_cast<double>(slice);
+                }
+                if (!is_short_pf && has_decoding && share_pct > 0.0) {
+                    const double chunk_ms =
+                        std::chrono::duration<double, std::milli>(Clock::now() - t_chunk0).count();
+                    decode_credit_ms = std::min(
+                        kMaxDecodeCreditMs,
+                        decode_credit_ms + chunk_ms * share_pct / (100.0 - share_pct));
+                }
                 if (done) {
                     const auto now = Clock::now();
                     s.pf_total_ms =
@@ -508,11 +692,15 @@ void MuseGlimmerCore::worker_loop() {
                     }
                 }
             } catch (...) {
+                const auto err = std::current_exception();
                 if (s.slot_id >= 0) {
-                    runner.batch_close_slot(s.slot_id, false);
+                    try {
+                        runner.batch_close_slot(s.slot_id, false);
+                    } catch (...) {
+                    }
                     s.slot_id = -1;
                 }
-                s.req->promise.set_exception(std::current_exception());
+                s.req->promise.set_exception(err);
                 active.erase(active.begin() + pf_idx);
                 continue;
             }
@@ -531,17 +719,27 @@ void MuseGlimmerCore::worker_loop() {
             if (active[i].prefill_done) { dec_indices.push_back(i); }
         }
 
-        if (!dec_indices.empty()) {
+        const auto t_round0 = Clock::now();
+        if (!dec_indices.empty()) try {
             const int B = static_cast<int>(dec_indices.size());
             // Check if all B ready sessions qualify for 1-Pass Batched DFlash2 (B <= 8, tot_T <= 16!)
             bool can_dflash = runner.has_dflash2() && (B <= 8);
+            // A stream with teacher-forced tokens pending takes plain steps until they are consumed.
+            for (int idx : dec_indices) {
+                if (!active[idx].forced_tokens.empty()) { can_dflash = false; }
+            }
             if (can_dflash) {
                 for (int idx : dec_indices) {
                     const auto& s    = active[idx];
                     const auto& samp = s.req->resolved.execution.sampling;
                     const int rem    = s.effective_max_new -
                                        static_cast<int>(s.result.generated_token_ids.size());
-                    if (!runner.batch_slot_dflash_synced(s.slot_id) || samp.top_k > 32 || rem < 2) {
+                    // KV room after this round's anchor must hold >= 1 draft (see batch_dflash2_step).
+                    const int kv_len = s.prompt_len +
+                                       static_cast<int>(s.result.generated_token_ids.size()) - 1;
+                    const int room   = static_cast<int>(instance_.capacity) - kv_len;
+                    if (!runner.batch_slot_dflash_synced(s.slot_id) || samp.top_k > 32 || rem < 2 ||
+                        room < 2) {
                         can_dflash = false;
                         break;
                     }
@@ -622,10 +820,31 @@ void MuseGlimmerCore::worker_loop() {
                     } else if (samp.temperature > 0.0f) {
                         next_tok = sample_from_top32(sr.top32_ids, sr.top32_vals, samp, s.rng);
                     }
+                    if (!s.forced_tokens.empty()) {
+                        next_tok = s.forced_tokens.front();
+                        s.forced_tokens.pop_front();
+                    }
                     s.next_input_tok = next_tok;
                     emit_token(s, next_tok);
                 }
             }
+        } catch (...) {
+            // An engine error in a shared round (e.g. KV pool exhausted) fails the sessions of
+            // that round only; their slots are released without committing KV to the cache.
+            const auto err = std::current_exception();
+            for (int idx : dec_indices) { fail_session(active[idx], err, /*keep_cache=*/false); }
+        }
+
+        if (!dec_indices.empty() && trace_on) {
+            std::fprintf(stderr, "SCHED round B=%d ms=%.1f credit=%.1f\n",
+                         static_cast<int>(dec_indices.size()),
+                         std::chrono::duration<double, std::milli>(Clock::now() - t_round0).count(),
+                         decode_credit_ms);
+        }
+        if (!dec_indices.empty() && decode_credit_ms > 0.0) {
+            decode_credit_ms = std::max(
+                0.0, decode_credit_ms -
+                         std::chrono::duration<double, std::milli>(Clock::now() - t_round0).count());
         }
 
         // 5. Reap finished / cancelled sessions immediately and release slots + CoW Radix pages!
@@ -635,7 +854,9 @@ void MuseGlimmerCore::worker_loop() {
                 active.erase(active.begin() + i);
             }
         }
+        publish_live();
     }
+    publish_live();
 }
 
 GenerationResult MuseGlimmerCore::execute_request_single(
@@ -906,7 +1127,7 @@ MemorySummary MuseGlimmerCore::memory_summary() const {
     ms.device                  = instance_.options.device;
     ms.max_context             = instance_.capacity;
     ms.kv_capacity_mode        = instance_.options.kv_capacity.mode;
-    ms.kv_capacity             = instance_.capacity;
+    ms.kv_capacity             = static_cast<std::uint32_t>(instance_.runner->kv_pool_tokens());
     ms.kv_cache                = (instance_.runner->options().kv_type ==
                                   ops::muse_glimmer::KvCacheDType::FP16)
                                      ? KvCacheStorage::BFloat16
@@ -926,8 +1147,20 @@ MemorySummary MuseGlimmerCore::memory_summary() const {
 }
 
 RuntimeStats MuseGlimmerCore::runtime_stats() const {
+    // Queue length first, under q_mu_ alone: never hold q_mu_ and mu_ together here.
+    std::uint32_t waiting = 0;
+    if (use_batch_worker_) {
+        std::lock_guard<std::mutex> qlk(q_mu_);
+        waiting = static_cast<std::uint32_t>(pending_.size());
+    }
     std::lock_guard<std::mutex> lock(mu_);
     RuntimeStats out                = stats_;
+    if (use_batch_worker_) {
+        out.running_requests      = live_running_.load(std::memory_order_relaxed);
+        out.prefilling_requests   = live_prefilling_.load(std::memory_order_relaxed);
+        out.decode_ready_requests = live_decoding_.load(std::memory_order_relaxed);
+        out.waiting_requests      = waiting;
+    }
     const auto cs                   = instance_.runner->prefix_cache_stats();
     out.device_state_occupied_slots = static_cast<std::uint32_t>(cs.slots);
     out.host_kv_occupied_bytes      = 0;

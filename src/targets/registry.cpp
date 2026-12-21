@@ -221,6 +221,12 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
         muse_glimmer::RunnerOptions ropts;
         ropts.device_index  = options.device;
         ropts.max_context   = static_cast<int>(options.max_context);
+        // --kv-capacity N above --max-context: one shared KV pool of N tokens for all sessions, each
+        // still limited to --max-context (Muse's own limit is 1,048,576 positions).
+        if (options.kv_capacity.mode == KvCapacityMode::Explicit &&
+            options.kv_capacity.explicit_tokens > options.max_context) {
+            ropts.kv_pool_tokens = static_cast<int>(options.kv_capacity.explicit_tokens);
+        }
         ropts.prefill_chunk = std::max(512, static_cast<int>(options.prefill_chunk));
         // Default to lossless INT8 full KV (0.0005 NLL delta -> fits 512K & 1M 100% in VRAM!)
         // `--kv-dtype k8v4` (or NINFER_MUSE_KV_TYPE=k8v4) enables INT8-K + INT4-V (~5.03 KiB/tok, +1.7 GiB headroom at 1M!)
@@ -246,9 +252,9 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
                                 (options.speculative.backend == SpeculativeBackend::DFlash2);
         ropts.enable_vision   = (options.purpose == EnginePurpose::Generation) &&
                                 options.enable_vision;
-        // Volta HMMA.884.F16.F16 (256x128x32 W64x64): +83 MHz clock boost at 250W TDP (95.7 TFLOP/s,
-        // ΔNLL=+0.00085!) + Scalable O(1) 512K FMM-2 + CountSketched OSF-MLP (~2,038 tok/s at 512K,
-        // 100% exact dense <= 4K and on final 128 query tokens, verbatim 512K Needle retrieval!).
+        // Volta HMMA.884.F16.F16 (256x128x32 W64x64) prefill GEMMs (measured KLD 0.002 vs FP32
+        // accumulate) + FMM-2 long-prompt attention (exact <= 8K and on the final 128 prompt
+        // tokens; measured KLD 0.09 at 512K). OSF-MLP is opt-in (see below).
         // Runtime overrides: NINFER_MUSE_GEMM_MODE, NINFER_MUSE_FMM_BUDGET, NINFER_MUSE_OSF_RANK,
         //                    NINFER_MUSE_OSF_DOWN_RANK, NINFER_MUSE_PREFILL_CHUNK.
         ropts.gemm_tile_mode = 8;
@@ -269,9 +275,20 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
         }
         if (options.purpose == EnginePurpose::Generation) {
             ropts.nope_fmm_budget  = 1024;
-            ropts.nope_fmm_min_pos = 8192;
-            ropts.osf_mlp_rank     = 1920;
-            ropts.osf_down_rank    = 1536;
+            // FMM-2 starts at 16K positions (was 8K): measured 2026-12-20, KLD vs exact prefill at
+            // 40K 0.086 -> 0.022 at the same prefill time (the first 8-16K positions cost quality
+            // and saved no time). Override with NINFER_MUSE_FMM_MIN_POS.
+            ropts.nope_fmm_min_pos = 16384;
+            if (const char* env_fmp = std::getenv("NINFER_MUSE_FMM_MIN_POS")) {
+                ropts.nope_fmm_min_pos = std::max(0, std::atoi(env_fmp));
+            }
+            // OSF-MLP (low-rank prefill MLP) is off by default: measured 2026-12-20 on 1.84M
+            // tokens of real text it was the main long-context quality loss (512K: KLD 0.52 and
+            // 72% top-1 agreement alone, vs 0.09 / 91% for FMM-2 alone) and rank 2560/2048
+            // produced NaN logits at 512K. It saved ~22% prefill time. Opt in with
+            // NINFER_MUSE_OSF_RANK / NINFER_MUSE_OSF_DOWN_RANK (e.g. 1920 / 1536).
+            ropts.osf_mlp_rank     = 0;
+            ropts.osf_down_rank    = 0;
             ropts.osf_min_layer    = 10;
             if (const char* env_fmm = std::getenv("NINFER_MUSE_FMM_BUDGET")) {
                 ropts.nope_fmm_budget = std::max(0, std::atoi(env_fmm));
@@ -297,6 +314,15 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
 
         auto inst      = std::make_unique<muse_glimmer::MuseGlimmerInstance>();
         inst->options  = options;
+        // Muse default --decode-share 50: while a long prompt prefills, live streams get half
+        // the GPU time instead of one round per 4K chunk (2x30K test: first stream finished
+        // 13 s sooner, second stream's first token 0.4 s later). `--decode-share P` (P > 0) or
+        // NINFER_MUSE_DECODE_SHARE=P (0..90, 0 = old strict alternation) override it.
+        if (inst->options.decode_share_percent == 0) { inst->options.decode_share_percent = 50; }
+        if (const char* env_ds = std::getenv("NINFER_MUSE_DECODE_SHARE")) {
+            inst->options.decode_share_percent =
+                static_cast<std::uint32_t>(std::clamp(std::atoi(env_ds), 0, 90));
+        }
         inst->capacity = options.max_context;
         inst->runner   = std::make_unique<muse_glimmer::MuseGlimmerRunner>(options.artifact_path,
                                                                            ropts);

@@ -230,6 +230,12 @@ void nvfp4_lm_head_softcap_topk32(const half* x_scaled, const float* inv_sx,
                                   std::size_t workspace_bytes, cudaStream_t stream,
                                   const std::int32_t* slot_ids = nullptr);
 
+// Decode/verify page-screening budget for full layers (pages of 64 tokens; 0 = dense attention,
+// -1 = automatic context-dependent budget, the default).
+int decode_exact_page_budget() noexcept;
+void set_decode_exact_page_budget(int pages) noexcept;
+void set_decode_screen_radius(float w) noexcept;
+
 // Workspace sizing helper (covers CUTLASS FP16 dequant + FlashDecoding split-K scratch).
 std::size_t muse_glimmer_workspace_bytes(int max_prefill_chunk, int max_context);
 
