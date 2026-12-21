@@ -5,6 +5,9 @@
 #     Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer --local-dir models
 #   docker compose -f docker-compose.muse.yml up -d
 #
+# For the uncensored release, download Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer from
+# WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all and set NINFER_MODEL to that file name.
+#
 # 1,048,576 tokens per request and in the KV pool shared by 4 sessions, image input.
 # Requires the NVIDIA Container Toolkit. Override any variable below in a .env file.
 services:

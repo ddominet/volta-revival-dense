@@ -2,7 +2,7 @@
 
 **Muse-Glimmer 1.5 30B and Qwen3.8-27B on one Tesla V100.** This C++/CUDA inference server runs **Muse-Glimmer 1.5 30B** with a **1,048,576-token context** and **Qwen3.8-27B** with a **262,144-token context** on a single NVIDIA Tesla V100 32 GB (`sm_70`). It serves text and images through OpenAI- and Anthropic-compatible HTTP APIs and a local CLI.
 
-This repository is version 5.0 of volta-revival-dense (until 5.0 named volta-revival-27B, and before 4.0 ninfer-v100-fast), forked from [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100), which ported [Neroued/ninfer](https://github.com/Neroued/ninfer) to the V100. Version 5.0 adds Muse-Glimmer 1.5 30B, read from the NInfer-all artifact format of [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all). Qwen3.8-27B serving is unchanged from 4.0; the v4.0 README, with its Qwen3.8-27B benchmark tables, is kept at [docs/history/README-v4.0.md](docs/history/README-v4.0.md). The sibling Qwen4 project is [ddominet/volta-revival-35B](https://github.com/ddominet/volta-revival-35B).
+This repository is version 5.0.1 of volta-revival-dense (until 5.0 named volta-revival-27B, and before 4.0 ninfer-v100-fast), forked from [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100), which ported [Neroued/ninfer](https://github.com/Neroued/ninfer) to the V100. Version 5.0 adds Muse-Glimmer 1.5 30B, read from the NInfer-all artifact format of [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all). Qwen3.8-27B serving is unchanged from 4.0; the v4.0 README, with its Qwen3.8-27B benchmark tables, is kept at [docs/history/README-v4.0.md](docs/history/README-v4.0.md). The sibling Qwen4 project is [ddominet/volta-revival-35B](https://github.com/ddominet/volta-revival-35B).
 
 Version `5.0`. [Muse-Glimmer guide](docs/muse-glimmer.md) · [Qwen3.8-27B benchmarks (v4.0)](docs/history/README-v4.0.md) · [Documentation](docs/README.md) · [HTTP serving](docs/serving.md) · [CLI guide](docs/cli.md)
 
@@ -153,6 +153,15 @@ Muse-Glimmer 1.5 30B, NInfer-all artifact (18.0 GiB VRAM with the vision tower a
 ```bash
 hf download WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all \
   Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer \
+  --local-dir models
+```
+
+The uncensored release of the same weights (an `ablation` component the server applies at run time, see
+[the guide](docs/muse-glimmer.md#the-uncensored-file-directional-ablation)) is served the same way:
+
+```bash
+hf download WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all \
+  Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer \
   --local-dir models
 ```
 

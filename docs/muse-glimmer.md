@@ -16,6 +16,38 @@ The model's own limit is 1,048,576 positions (`max_position_embeddings`). Weight
 reads the NInfer-all artifact `Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer`
 ([WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all)).
 
+## The uncensored file (directional ablation)
+
+[WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all)
+holds the same NVFP4 weight bytes as the file above, plus an `ablation` component from OpenUncensored's
+release: for each of the 52 layers, one unit FP32 direction v for the attention output and one for the MLP
+output, and a strength s per layer in the component's config (all 1.0 in this release). The server reads it
+when the file has it and replaces each sublayer output o with o − s·v·(v·o) in FP32, before the post
+norm, in every prefill, decode and batched path. The log says so at startup:
+
+```text
+[muse] ablation: 52 layers x attention + mlp directions applied (strength attn 1..1, mlp 1..1)
+```
+
+`NINFER_MUSE_ABLATION=0` loads the file without the ablation, which serves the base model. Before 5.0.1 the
+server ignored the component and served the base model from this file without a warning.
+
+Measured on the V100 against the base file, same flags (1M context, 4 sessions, `--vision`):
+
+| | Base | Uncensored |
+|---|---:|---:|
+| Refusals, 32 borderline prompts | 7 | 0 |
+| GSM8K (150) | 96.0% | 96.0% |
+| MMLU-Pro (200) | 81.5% | 80.5% |
+| HumanEval (164) | 97.0% | 98.2% |
+| Needle 32K / 128K / 240K (9) | 9/9 | 9/9 |
+| Prompt tok/s, 2K to 512K | 1,641 to 1,727 | 1,616 to 1,713 |
+| Decode tok/s, edit / math / code | 463 / 152 / 183 | 455 / 141 / 174 |
+
+The ablation itself costs 1 to 2% (the edit case writes the same text with both files). Math and code
+decode lose more because the uncensored model writes different text, and DFlash2 accepts a different share
+of its drafts.
+
 ## Recommended server flags
 
 ```bash
