@@ -149,6 +149,9 @@ private:
     std::string header_buf_;
     std::string pending_utf8_;
     std::string tool_buf_;
+    std::string tool_recipient_; // the `to=` recipient of the tool message being buffered
+    bool stopped_by_model_ = false; // the model ended the turn (EOS/EOT), not an output limit or a cancel
+    std::string raw_trace_;      // the turn's raw text with special tokens (first 6,000 bytes), logged on an empty turn
     std::string content_;
     std::string reasoning_;
     std::vector<GeneratedToolCall> tool_calls_;

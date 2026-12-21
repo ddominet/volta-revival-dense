@@ -10,7 +10,9 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <regex>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -924,59 +926,80 @@ void MuseStreamDecoder::flush_utf8_pending(OutputChannel ch,
 
 void MuseStreamDecoder::parse_atem_buffer() {
     if (tool_buf_.empty()) { return; }
-    std::size_t pos = 0;
-    while (true) {
-        const auto inv_b = tool_buf_.find("<atem:invoke", pos);
-        if (inv_b == std::string::npos) { break; }
+    const std::size_t calls_before = tool_calls_.size();
+    // Calls as the release's ATEM markup (<atem:invoke name="f"><atem:parameter name="k">v</atem:parameter>...) and
+    // the variants the model also writes: <invoke ...> or <function ...>, with or without the atem: prefix, and
+    // quoted or bare names. A call without a name takes the message's recipient.
+    static const std::regex call_re(
+        R"re(<(?:atem:)?(invoke|function)\b([^>]*)>([\s\S]*?)</(?:atem:)?\1\s*>)re");
+    static const std::regex param_re(
+        R"re(<(?:atem:)?parameter\b([^>]*)>([\s\S]*?)</(?:atem:)?parameter\s*>)re");
+    static const std::regex name_re(R"re(name\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))re");
+    auto attr_name = [](const std::string& attrs) {
+        std::smatch m;
+        if (!std::regex_search(attrs, m, name_re)) { return std::string(); }
+        return m[1].matched ? m[1].str() : m[2].matched ? m[2].str() : m[3].str();
+    };
+    std::string recipient = tool_recipient_;
+    if (recipient.rfind("functions.", 0) == 0) { recipient = recipient.substr(10); }
+    for (auto it = std::sregex_iterator(tool_buf_.begin(), tool_buf_.end(), call_re); it != std::sregex_iterator(); ++it) {
         tool_diag_.marker_seen = true;
-        const auto gt          = tool_buf_.find('>', inv_b);
-        const auto inv_e       = tool_buf_.find("</atem:invoke>", gt == std::string::npos ? inv_b : gt);
-        if (gt == std::string::npos || inv_e == std::string::npos) { break; }
-
-        std::string hdr = tool_buf_.substr(inv_b, gt - inv_b);
-        std::string fn_name;
-        const auto nm_pos = hdr.find("name=\"");
-        if (nm_pos != std::string::npos) {
-            const auto nm_e = hdr.find('"', nm_pos + 6);
-            if (nm_e != std::string::npos) { fn_name = hdr.substr(nm_pos + 6, nm_e - (nm_pos + 6)); }
-        }
-
+        std::string fn_name = attr_name((*it)[2].str());
+        if (fn_name.empty() && recipient != "tool") { fn_name = recipient; }
+        const std::string body = (*it)[3].str();
         Json args_obj = Json::object();
-        std::size_t p = gt + 1;
-        while (p < inv_e) {
-            const auto pb = tool_buf_.find("<atem:parameter", p);
-            if (pb == std::string::npos || pb >= inv_e) { break; }
-            const auto pgt = tool_buf_.find('>', pb);
-            const auto pe  = tool_buf_.find("</atem:parameter>", pgt == std::string::npos ? pb : pgt);
-            if (pgt == std::string::npos || pe == std::string::npos || pe > inv_e) { break; }
-            std::string phdr = tool_buf_.substr(pb, pgt - pb);
-            std::string key;
-            const auto kp = phdr.find("name=\"");
-            if (kp != std::string::npos) {
-                const auto ke = phdr.find('"', kp + 6);
-                if (ke != std::string::npos) { key = phdr.substr(kp + 6, ke - (kp + 6)); }
+        for (auto pit = std::sregex_iterator(body.begin(), body.end(), param_re); pit != std::sregex_iterator(); ++pit) {
+            const std::string key = attr_name((*pit)[1].str());
+            const std::string val = (*pit)[2].str();
+            if (key.empty()) { continue; }
+            const Json parsed = Json::parse(val, nullptr, false);
+            if (!parsed.is_discarded()) {
+                args_obj[key] = parsed;
+            } else {
+                args_obj[key] = val;
             }
-            std::string val = tool_buf_.substr(pgt + 1, pe - (pgt + 1));
-            if (!key.empty()) {
-                try {
-                    args_obj[key] = Json::parse(val);
-                } catch (...) {
-                    args_obj[key] = val;
-                }
-            }
-            p = pe + 17;
         }
         if (!fn_name.empty()) {
             tool_calls_.push_back(GeneratedToolCall{std::move(fn_name), args_obj.dump()});
             tool_diag_.structured_call_count++;
         }
-        pos = inv_e + 14;
+    }
+    if (tool_calls_.size() == calls_before) {
+        // The system prompt names the tool as the recipient ("to=[func_name]"). A body of plain JSON arguments
+        // (optionally in a ``` fence) is that tool's call; anything else is reported instead of being dropped.
+        std::string body = tool_buf_;
+        auto trim = [](std::string& x) {
+            const auto b = x.find_first_not_of(" \t\r\n");
+            const auto e = x.find_last_not_of(" \t\r\n");
+            x = (b == std::string::npos) ? std::string() : x.substr(b, e - b + 1);
+        };
+        trim(body);
+        if (body.rfind("```", 0) == 0) {
+            const auto nl = body.find('\n');
+            const auto close = body.rfind("```");
+            if (nl != std::string::npos && close != std::string::npos && close > nl) {
+                body = body.substr(nl + 1, close - nl - 1);
+                trim(body);
+            }
+        }
+        std::string name = tool_recipient_;
+        if (name.rfind("functions.", 0) == 0) { name = name.substr(10); }
+        const Json args = Json::parse(body, nullptr, false);
+        if (!name.empty() && name != "tool" && !args.is_discarded() && args.is_object()) {
+            tool_calls_.push_back(GeneratedToolCall{std::move(name), args.dump()});
+            tool_diag_.structured_call_count++;
+        } else {
+            std::fprintf(stderr, "[muse] tool message to=%s was not parsed (%zu bytes): %.400s\n",
+                         tool_recipient_.c_str(), tool_buf_.size(), tool_buf_.c_str());
+        }
     }
     tool_buf_.clear();
 }
 
 bool MuseStreamDecoder::push_token(TokenId tok, std::vector<OutputDelta>& deltas_out) {
+    if (raw_trace_.size() < 6000) { raw_trace_ += frontend_.decode_token_bytes(tok, false); }
     if (tok == MuseGlimmerConfig::kEosToken || tok == MuseGlimmerConfig::kEotToken) {
+        stopped_by_model_ = true;
         finish(deltas_out);
         return true;
     }
@@ -1014,6 +1037,11 @@ bool MuseStreamDecoder::push_token(TokenId tok, std::vector<OutputDelta>& deltas
         } else {
             state_ = State::InToolCall;
             tool_buf_.clear();
+            const auto to = header_buf_.find("to=");
+            std::size_t e = to + 3;
+            while (e < header_buf_.size() && !std::isspace(static_cast<unsigned char>(header_buf_[e])) &&
+                   header_buf_[e] != '<') { ++e; }
+            tool_recipient_ = header_buf_.substr(to + 3, e - (to + 3));
         }
         header_buf_.clear();
         return false;
@@ -1051,6 +1079,15 @@ void MuseStreamDecoder::finish(std::vector<OutputDelta>& deltas_out) {
         flush_utf8_pending(OutputChannel::Content, deltas_out);
     } else if (state_ == State::InToolCall) {
         parse_atem_buffer();
+    }
+    if (!raw_output_ && stopped_by_model_ && tool_calls_.empty() && content_.find_first_not_of(" \t\r\n") == std::string::npos) {
+        // A turn with neither an answer nor a tool call: log what the model wrote, so it can be diagnosed.
+        std::string shown = raw_trace_.size() > 1500 ? raw_trace_.substr(0, 700) + " [...] " +
+                                                           raw_trace_.substr(raw_trace_.size() - 700)
+                                                     : raw_trace_;
+        for (char& c : shown) { if (c == '\n') { c = ' '; } }
+        std::fprintf(stderr, "[muse] turn ended with no answer and no tool call (%zu bytes): %s\n",
+                     raw_trace_.size(), shown.c_str());
     }
 }
 
