@@ -88,13 +88,31 @@ While one request reads a long prompt, the others keep decoding:
 
 ## Speed and accuracy settings
 
-Long prompts use two approximations. Both were measured against exact computation on a 1.84M-token mixed
-corpus (Wikipedia, arXiv, code, chat, Chinese text, CUDA documentation) with `ninfer-muse-bench
---longctx-eval`. KLD is the divergence of the next-token distribution from the exact one (lower is better).
+Long prompts use two approximations. Both were measured against exact computation.
+
+### Method
+
+| Item | Value |
+|---|---|
+| Tool | `ninfer-muse-bench --longctx-eval FILE`, then `--kld-compare A B` |
+| Text | a 1.84M-token mixed corpus: Wikipedia, arXiv, source code, chat, Chinese Wikipedia, CUDA documentation |
+| Checkpoints | 131K, 512K and about 1M tokens into the text |
+| Rows per checkpoint | 64 natural next tokens, plus 64 tokens of a span copied from 7/8 of the context back |
+| Reference | exact prefill (FP32 accumulation, no FMM-2) and dense decode attention |
+| Figures | KLD of the next-token distribution from the reference (lower is better) and how often the top-1 token matches |
+
+Reading the results:
+
+- 64 rows per cell make the figures indicative, not precise.
+- The copied span tests recall from far back in the context; natural tokens test ordinary continuation.
+- The prompt path is not bit-identical from run to run (KLD about 0.006 between two runs of the same build),
+  so differences below that are noise.
+
+### Settings
 
 | Setting | Default | Measured effect |
 |---|---|---|
-| FMM-2 long-prompt attention | on from position 16,384 | 512K: KLD 0.09, 91% same top-1 token. A 1M prompt takes 68 min to read without it, 10 min with it |
+| FMM-2 long-prompt attention | on from position 16,384 | 512K: KLD 0.09, 91% same top-1 token. A 1M prompt takes 10 min (68 min fully exact) |
 | Decode page screening | 1,024 pages up to 256K, 2,048 above | 512K: KLD 0.014 (2,048) vs 0.050 (1,024); 131K: 0.0004 |
 | FP16-accumulate prefill GEMMs | on | KLD 0.002 |
 | Low-rank prefill MLP (OSF) | off | KLD 0.52 at 512K, can produce NaN; saves about 22% prefill time |

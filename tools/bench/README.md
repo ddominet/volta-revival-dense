@@ -191,3 +191,16 @@ python3 tools/bench/run_serve_concurrency.py \
 Use `--kv-capacity auto` when the fixed corpus needs more shared KV than the default 262,144-token
 pool. A point is intentionally not resumable: combining fragments from separate server processes
 would not preserve either a steady interval or one continuous makespan.
+
+## Muse-Glimmer serving benchmark
+
+`run_muse_glimmer_bench.py` produced the Muse-Glimmer tables in the project README: decode by task, cold
+prompts from 2K to 1M tokens, follow-up turns, 1/2/4 sessions, four uneven sessions, images, and short
+requests while a 500K-token prompt is read. It needs only the Python standard library and a running
+`ninfer-serve`:
+
+```bash
+python3 tools/bench/run_muse_glimmer_bench.py --url http://127.0.0.1:8080 \
+  --corpus wikitext-2-test.txt --out muse.jsonl \
+  --sections decode,cold,warm,sessions,uneven,images,during --images path/to/pngs
+```
