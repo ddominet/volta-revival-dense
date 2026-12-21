@@ -1,4 +1,4 @@
-# Single-GPU NInfer server on a Tesla V100 (v4.0).
+# Qwen3.8-27B on one Tesla V100 (volta-revival-dense v5.0). Muse-Glimmer: docker-compose.muse.yml.
 #
 #   mkdir -p models
 #   hf download WarlaxZ/Qwen3.8-27B-NVFP4-QAD-NInfer-V100 qwen3_8_27b_nvfp4_qad.ninfer \
@@ -9,7 +9,7 @@
 # Requires the NVIDIA Container Toolkit. Override any variable below in a .env file.
 services:
   ninfer:
-    image: ${NINFER_IMAGE:-ghcr.io/ddominet/ninfer-v100:latest}
+    image: ${NINFER_IMAGE:-ghcr.io/ddominet/volta-revival-dense:latest}
     build:
       context: .
     restart: unless-stopped

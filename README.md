@@ -1,87 +1,129 @@
-# volta-revival-27B
+# volta-revival-dense
 
-**Qwen3.8-27B on one Tesla V100.** This C++/CUDA inference server runs **Qwen3.8-27B** with a **262,144-token context** on a single NVIDIA Tesla V100 32 GB (`sm_70`). It serves text, images and video through OpenAI- and Anthropic-compatible HTTP APIs and a local CLI.
+**Dense language models on one Tesla V100 32 GB.** This C++/CUDA inference server runs
+**Muse-Glimmer 1.5 30B** with a **1,048,576-token context** and image input, and **Qwen3.8-27B** with a
+262,144-token context, on a single NVIDIA Tesla V100 (`sm_70`). It serves OpenAI- and
+Anthropic-compatible HTTP APIs and a local CLI.
 
-This repository is version 4.0 of volta-revival-27B (until 4.0 named ninfer-v100-fast), forked from [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100), which ported [Neroued/ninfer](https://github.com/Neroued/ninfer) to the V100. Earlier releases (v1.0, v2.0 and v3.0) rebuilt V100 attention, DFlash2 speculative decoding and NVIDIA NVFP4 QAD support; the full v3.0 README, including older benchmark tables, the cross-engine comparison and the v1–v3 change lists, is kept at [docs/history/README-v3.0.md](docs/history/README-v3.0.md). The sibling Qwen4 project is [ddominet/volta-revival-35B](https://github.com/ddominet/volta-revival-35B), from which version 4.0 ported its Volta Gated DeltaNet kernels.
+With Muse-Glimmer, one card reads prompts at about **1,700 tokens/s at every length up to 1M**, decodes
+73–463 tokens/s on short prompts, and serves four sessions at once that share one
+**1,048,576-token KV pool**.
 
-Version `4.0`. [v3.0 benchmarks & history](docs/history/README-v3.0.md) · [Documentation](docs/README.md) · [HTTP serving](docs/serving.md) · [CLI guide](docs/cli.md)
+Version `5.0`. This repository continues [volta-revival-27B](https://github.com/ddominet/volta-revival-27B)
+(Qwen3.8-27B only, up to v4.0). [Muse-Glimmer guide](docs/muse-glimmer.md) ·
+[Documentation](docs/README.md) · [HTTP serving](docs/serving.md) · [CLI guide](docs/cli.md) ·
+[v4.0 README](docs/history/README-v4.0.md)
 
 ## Benchmarks
 
-All v4.0 figures below were measured on one Tesla V100-PCIe-32GB with CUDA 12.8, ECC off, the memory clock at 1,053 MHz (stock 877 MHz) and the power limit at 250 W. A stock card was not measured. Both v3.0 and v4.0 used the recommended server flags: NVFP4 QAD artifact, DFlash2 `K=7`, INT8 KV cache, 262,144 context, 8 lanes, prefill chunk 2048, `--no-cuda-graph` and `--vision`.
+Muse-Glimmer figures were measured on one Tesla V100-PCIe-32GB with CUDA 12.8 and raised clocks: SM
+1,530 MHz and memory 1,107 MHz (stock maximum 1,380 and 877 MHz), power limit 250 W, ECC
+off. A stock card was not measured. Flags: the [recommended set](#muse-glimmer-15-30b)
+(`--vision`, 4 sessions, INT8 KV, DFlash2 `K=7`). Prompts are natural text with a fact placed in the
+middle; every answer below found it. Greedy decoding, thinking off, 256 output tokens.
 
-v3.0 and v4.0 were measured back to back on the same card with the same flags and the same client as the
-v3.0 tables: cold natural-text prompts (prose, fiction and source code from `eval/corpora/perplexity-1m`) over
-HTTP, greedy decoding, thinking off, 256 output tokens per request; 6 requests per row up to 24K and 3 from 90K.
+### Muse-Glimmer: prompt length
 
-### Prompt processing by context length
+One request at a time, cold (nothing cached):
 
-| Prompt (mean tokens) | v3.0 tok/s | v4.0 tok/s | Change | v4.0 time to first token |
+| Prompt (tokens) | Prompt reading, tok/s | Time to first token | Decode, tok/s |
+|---|---:|---:|---:|
+| 2K (2,080) | 1,641 | 1.3 s | 163.9 |
+| 8K (7,929) | 1,725 | 4.6 s | 124.1 |
+| 15K (15,130) | 1,727 | 8.8 s | 98.7 |
+| 30K (29,513) | 1,703 | 17.3 s | 94.1 |
+| 60K (58,189) | 1,698 | 34.3 s | 84.3 |
+| 121K (117,778) | 1,703 | 1.2 min | 78.3 |
+| 261K (253,553) | 1,692 | 2.5 min | 72.7 |
+| 512K (486,363) | 1,689 | 4.8 min | 76.1 |
+| 1M (961,501) | 1,659 | 9.7 min | 61.7 |
+
+Prompt reading stays at about 1,700 tokens/s up to 1M tokens because the long-prompt attention (FMM-2)
+keeps its cost almost flat; see [accuracy settings](docs/muse-glimmer.md#speed-and-accuracy-settings).
+Decode speed depends on how many drafted tokens are accepted, so single answers vary by about ±10%.
+
+### Muse-Glimmer: follow-up turns
+
+A follow-up adds about 4,100 tokens to a conversation that is already cached:
+
+| Conversation so far | New tokens | Time to first token | Reading, tok/s | Decode, tok/s |
 |---|---:|---:|---:|---:|
-| ~60 | 392 | 393 | 0% | 0.15 s |
-| 1K (1,127) | 1,073 | 1,157 | +7.8% | 0.97 s |
-| 6K (5,935) | 1,266 | 1,364 | +7.7% | 4.35 s |
-| 24K (24,108) | 1,163 | 1,243 | +6.9% | 19.4 s |
-| 90K (88,515) | 860 | 901 | +4.8% | 98.4 s |
-| 180K (171,901) | 643 | 665 | +3.4% | 260 s |
-| 250K (238,455) | 537 | 551 | +2.7% | 435 s |
+| 8K | 4,144 | 2.65 s | 1,566 | 92.2 |
+| 30K | 4,134 | 2.87 s | 1,441 | 107.3 |
+| 121K | 4,099 | 3.45 s | 1,188 | 76.3 |
 
-The gain is largest up to 24K. Past that, attention over the growing context takes a larger share of the time,
-and 4.0 does not change the attention kernel. Prefill speed is the same with `--vision` on or off (within 0.5%).
+### Muse-Glimmer: short prompts
 
-### Decoding by context length
+Decode speed by task, median of 3 runs:
 
-Single request, tokens per second, same prompts as above:
+| Task | Decode, tok/s |
+|---|---:|
+| Edit a 98-line file | 463.0 |
+| Write code | 182.2 |
+| Math derivation (thinking on) | 152.1 |
+| Write a story | 73.2 |
 
-| Prompt | v3.0 | v4.0 |
+### Muse-Glimmer: several sessions at once
+
+Short prompts (one-line story requests), 256 output tokens per request, mean of 3 runs:
+
+| Sessions | Total tokens/s (wall clock) | Decode per session, tok/s |
 |---|---:|---:|
-| ~60 | 117.5 | 116.4 |
-| 1K | 124.0 | 122.0 |
-| 6K | 108.6 | 110.5 |
-| 24K | 99.2 | 95.5 |
-| 90K | 80.3 | 78.4 |
-| 180K | 62.4 | 65.4 |
-| 250K | 57.0 | 59.6 |
+| 1 | 68 | 72 |
+| 2 | 114 | 62 |
+| 4 | 199 | 57 |
 
-4.0 does not change the decode path; the differences are run-to-run noise. Decode speed depends mostly on how
-many drafted tokens are accepted, so single prompts in a row range widely (for example 66.6 to 122.5 tok/s at 24K).
+Four sessions of very different length (560K, 220K, 110K and 55K tokens), all sent at once:
 
-### Concurrent requests
+| Session | Prompt tokens | Time to first token | Found the fact |
+|---|---:|---:|---:|
+| 560K | 543,526 | 9.2 min | yes |
+| 220K | 213,744 | 3.7 min | yes |
+| 110K | 107,290 | 1.6 min | yes |
+| 55K | 53,487 | 32 s | yes |
+| all four | 918,047 | 9.3 min (last) |  |
 
-Aggregate decode, short prompts, 256 tokens per request, mean of 3 runs:
+The card reads the four prompts together at about 1,670 tokens/s in total. A short request that arrives
+while a 500K prompt is being read decodes at 294–297 tokens/s once the chunk that was running ends.
 
-| Streams | v3.0 | v4.0 |
-|---:|---:|---:|
-| 1 | 115.9 | 120.3 |
-| 2 | 182.2 | 175.1 |
-| 4 | 211.4 | 202.8 |
-| 8 | 301.0 | 305.0 |
+### Muse-Glimmer: images
 
-Also unchanged within run-to-run noise (about ±4% on this test).
+Time to first token for one image and a question (the image is scaled to at most 4,096 image tokens). The same image sent again is answered from the image cache.
 
-### Images and video
+| Image | Prompt tokens | First time | Same image again | Correct |
+|---|---:|---:|---:|---:|
+| 640×400 | 384 | 0.45 s | 0.13 s | yes |
+| 1280×800 | 1,335 | 0.95 s | 0.14 s | yes |
+| 1920×1200 | 3,043 | 1.89 s | 0.15 s | yes |
+| 3840×2160 | 4,157 | 2.48 s | 0.15 s | yes |
 
-The vision encoder now runs on Volta tensor cores:
+### Compared with Qwen3.8-27B
 
-- A 2,080-token image drops from 11.8 s to 2.55 s to first token; vision attention alone drops from 9.27 s to 0.64 s.
-- Smaller images (100–1,000 tokens) take about 0.3 to 1.3 s to first token.
-- 18 of 18 test questions about images and a short video were answered correctly.
-- With `--vision` enabled, the full 262,144-token INT8 KV cache still fits; free VRAM falls from 1.06 GiB to 584 MiB.
+Both models on the same card. The Qwen3.8-27B figures are from the
+[v4.0 tables](docs/history/README-v4.0.md#benchmarks) (its own client and prompts, memory clock 1,053
+MHz, 8 sessions, 262,144 context); the Muse-Glimmer figures are from the tables above, at the nearest prompt length.
 
-### Accuracy
+| Prompt | Qwen3.8-27B reading | Muse-Glimmer reading | Qwen3.8-27B decode | Muse-Glimmer decode |
+|---|---:|---:|---:|---:|
+| ~6K (Muse: 8K) | 1,364 | 1,725 | 110.5 | 124.1 |
+| ~24K (Muse: 30K) | 1,243 | 1,703 | 95.5 | 94.1 |
+| ~90K (Muse: 121K) | 901 | 1,703 | 78.4 | 78.3 |
+| ~250K (Muse: 261K) | 551 | 1,692 | 59.6 | 72.7 |
+| 512K | not supported | 1,689 |  | 76.1 |
+| 1M | not supported | 1,659 |  | 61.7 |
 
-Perplexity on the bundled `eval/corpora/perplexity-1m` quick corpus with INT8 KV (lower is better):
+Tokens per second. Several sessions with short prompts (total tokens/s): Qwen3.8-27B 120 (1), 175 (2), 203 (4); Muse-Glimmer 68 (1), 114 (2), 199 (4). Largest context: 262,144 vs 1,048,576 tokens.
 
-| Context | v3.0 | v4.0 |
-|---|---:|---:|
-| 4K | 4.2876 | 4.2877 |
-| 64K | 4.0550 | 4.0537 |
-
-The fused GEMM changes produce bit-identical output; only the chunked GDN changes rounding.
+Muse-Glimmer reads long prompts much faster because only 13 of its 52 layers attend to the whole context
+and FMM-2 keeps that attention cheap. Decode speeds are close at matching lengths; both depend mostly on how
+many drafted tokens are accepted, which changes with the text. The session totals are not directly
+comparable: the Muse-Glimmer run writes stories, which accept few drafted tokens.
 
 ## Getting started
 
-Requirements: 64-bit Linux, a Tesla V100 32 GB, CUDA Toolkit 12.8 (the last toolkit with `sm_70` support), CMake 3.28 or newer, a C++20 compiler, Ninja, `pkg-config`, FFmpeg development libraries (`libavformat >= 60`, `libavcodec >= 60`, `libavutil >= 58`, `libswscale >= 7`) and `libcurl >= 7.85`.
+Requirements: 64-bit Linux, a Tesla V100 32 GB, CUDA Toolkit 12.8 (the last toolkit with `sm_70` support),
+CMake 3.28 or newer, a C++20 compiler, Ninja, `pkg-config`, FFmpeg development libraries
+(`libavformat >= 60`, `libavcodec >= 60`, `libavutil >= 58`, `libswscale >= 7`) and `libcurl >= 7.85`.
 
 ### Build
 
@@ -92,33 +134,56 @@ cmake -S . -B build-v100 -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-v100 -j
 ```
 
-At startup on Volta, NVFP4, FP8, W8, Q4, Q5 and Q6 weights are repacked in place on the GPU into native Volta QPN fragment layouts. The `.ninfer` file on disk is untouched and temporary repack memory is freed before serving begins.
+### Muse-Glimmer 1.5 30B
 
-### Download or convert the model
+Download the NInfer-all artifact (18.0 GiB):
 
-Recommended artifact (`qwen3_8_27b_nvfp4_qad.ninfer`, 16.8 GiB VRAM):
+```bash
+hf download WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all \
+  Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer --local-dir models
+```
+
+Serve:
+
+```bash
+./build-v100/apps/ninfer-serve models/Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer \
+  --host 0.0.0.0 --port 8080 \
+  --max-context 1048576 \
+  --max-concurrency 4 --pending-timeout-ms 900000 \
+  --kv-dtype int8 --spec dflash2 --draft-tokens 7 \
+  --preserve-thinking --default-thinking-budget 1024 --default-max-tokens 16384 \
+  --host-kv-mib 2048 --host-state-slots 4 \
+  --vision
+```
+
+With Docker: `docker compose -f docker-compose.muse.yml up -d`.
+
+Quick check:
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "muse-glimmer-1.5-30b",
+    "messages": [{"role": "user", "content": "Reply with one short sentence."}],
+    "max_tokens": 64,
+    "thinking_budget": 256
+  }'
+```
+
+The [Muse-Glimmer guide](docs/muse-glimmer.md) explains the shared KV pool, the thinking budget, the
+settings that trade accuracy for speed, and VRAM use.
+
+### Qwen3.8-27B
+
+Download the NVFP4 QAD artifact (16.8 GiB VRAM):
 
 ```bash
 hf download WarlaxZ/Qwen3.8-27B-NVFP4-QAD-NInfer-V100 \
-  qwen3_8_27b_nvfp4_qad.ninfer \
-  --local-dir models
+  qwen3_8_27b_nvfp4_qad.ninfer --local-dir models
 ```
 
-Or convert directly from NVIDIA ModelOpt (`nvidia/Qwen3.8-27B-NVFP4-QAD`):
-
-```bash
-python3 -m tools.convert.qwen3_8_27b.convert_nvfp4_qad \
-  --model /path/to/Qwen3.8-27B-base-bf16 \
-  --quantized-model /path/to/Qwen3.8-27B-NVFP4-QAD \
-  --dflash2-model /path/to/Qwen3.8-27B-DFlash2 \
-  --out models/qwen3_8_27b_nvfp4_qad.ninfer
-```
-
-The earlier NInfer v2 NVFP4 artifact (`qwen3_8_27b_nvfp4.ninfer`, 20.0 GiB VRAM) remains supported; see [docs/history/README-v3.0.md](docs/history/README-v3.0.md) for its download command.
-
-### Serve
-
-The four v4.0 prefill environment flags are off by default in the binary. Export them before starting a bare binary:
+Serve with the v4.0 prefill flags:
 
 ```bash
 export NINFER_GDN_VOLTA_CHUNKED=1
@@ -128,99 +193,66 @@ export NINFER_NVFP4_DIRECT_SPLIT=1
 
 ./build-v100/apps/ninfer-serve models/qwen3_8_27b_nvfp4_qad.ninfer \
   --host 0.0.0.0 --port 8080 \
-  --max-context 262144 \
-  --kv-capacity 262144 \
-  --prefill-chunk 2048 \
-  --max-concurrency 8 \
-  --device-state-slots 16 \
-  --host-kv-mib 6144 \
-  --host-state-slots 16 \
-  --decode-share 50 \
-  --no-cuda-graph \
-  --kv-dtype int8 \
-  --spec dflash2 --draft-tokens 7 \
-  --lm-head-draft
+  --max-context 262144 --kv-capacity 262144 \
+  --prefill-chunk 2048 --max-concurrency 8 \
+  --device-state-slots 16 --host-kv-mib 6144 --host-state-slots 16 \
+  --decode-share 50 --no-cuda-graph --kv-dtype int8 \
+  --spec dflash2 --draft-tokens 7 --lm-head-draft
 ```
 
-Add `--vision` to enable image and video input.
+Add `--vision` for image and video input. With Docker: `docker compose up -d`. Conversion from NVIDIA
+ModelOpt and the older artifacts are covered in the [v4.0 README](docs/history/README-v4.0.md).
 
-The server exposes OpenAI Chat Completions, OpenAI Responses and Anthropic Messages APIs (streaming, tool calls, token counting and usage accounting), with thinking and non-thinking modes, chunked prefill, `--decode-share` decode/prefill interleaving, DFlash2 with n-gram copy speculation, MTP (`--spec mtp`), and INT8/FP8/BF16 paged KV caching with pinned host RAM overflow (`--host-kv-mib`, `--host-state-slots`).
+## What is new in 5.0
 
-Quick check:
-
-```bash
-curl http://127.0.0.1:8080/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{
-    "model": "qwen3.8-27b",
-    "messages": [{"role": "user", "content": "Reply with one short sentence."}],
-    "max_tokens": 64
-  }'
-```
-
-One-shot CLI:
-
-```bash
-./build-v100/apps/ninfer models/qwen3_8_27b_nvfp4_qad.ninfer \
-  --prompt "Explain prefill and decode, then give a concise conclusion." \
-  --max-context 32768 \
-  --max-new 4096 \
-  --kv-dtype int8 \
-  --spec dflash2 --draft-tokens 7 \
-  --lm-head-draft
-```
-
-### Docker and Kubernetes
-
-The Docker image ([Dockerfile](Dockerfile), [.github/workflows/image.yml](.github/workflows/image.yml)) builds for `sm_70` with CUDA 12.8 and sets all four prefill flags to `1`, so `docker compose` and the Kubernetes manifest get them automatically.
-
-With the NVIDIA Container Toolkit installed:
-
-```bash
-mkdir -p models
-hf download WarlaxZ/Qwen3.8-27B-NVFP4-QAD-NInfer-V100 qwen3_8_27b_nvfp4_qad.ninfer \
-  --local-dir models
-docker compose up -d            # pull published image
-docker compose up -d --build    # or build locally
-```
-
-[docker-compose.yml](docker-compose.yml) defaults to the NVFP4 QAD + DFlash2 setup (262,144 context, 8 lanes, 16 GPU state slots, INT8 KV, `--spec dflash2 --draft-tokens 7`). Override settings with `NINFER_MODEL`, `NINFER_GPU`, `NINFER_PORT`, `NINFER_MODELS`, `NINFER_MAX_CONTEXT`, `NINFER_MAX_CONCURRENCY`, `NINFER_DEVICE_STATE_SLOTS`, `NINFER_SPEC` and `NINFER_DRAFT_TOKENS`.
-
-For Kubernetes, [deploy/kubernetes/ninfer.yaml](deploy/kubernetes/ninfer.yaml) defines a PVC, a single-GPU `Recreate` Deployment and a Service. Place `qwen3_8_27b_nvfp4_qad.ninfer` on the `ninfer-models` PVC, then apply it:
-
-```bash
-kubectl create namespace ninfer
-kubectl -n ninfer apply -f deploy/kubernetes/ninfer.yaml
-```
-
-## What is new in 4.0
-
-- **Chunked Volta GDN prefill (`NINFER_GDN_VOLTA_CHUNKED=1`):** Gated DeltaNet prefill now runs whole 64-token chunks on Volta FP16 tensor cores instead of the token-by-token recurrence (ported from [volta-revival-35B](https://github.com/ddominet/volta-revival-35B)). GDN time for a 24K prompt fell from 1.40 s to 0.65 s.
-- **Fused prefill MLP (`NINFER_NVFP4_FUSED_MLP=1`):** The prefill MLP runs as one fused function, computing SwiGLU inside the gate/up GEMM epilogue and writing straight into the down projection's FP16 input. This removes two FP32 intermediate planes, a kernel and two copies per layer, cutting the MLP workspace from 591 MB to 469 MB.
-- **Fused residual add (`NINFER_NVFP4_FUSED_RESIDUAL=1`):** The residual add is folded into the down-projection and output-projection GEMM epilogues.
-- **Direct split projections (`NINFER_NVFP4_DIRECT_SPLIT=1`):** The NVFP4 and FP8 input projections write `q`/`k`/`v`/`gate` (and `qkv`/`z`) directly to their destinations instead of writing one large intermediate buffer followed by a split copy.
-- **Tensor-core vision encoder:** Vision attention uses a new FP16 tensor-core flash attention kernel (head dim 72, per-image segments; set `NINFER_VISION_ATTN_TC=0` to use the old kernel). The vision MLP down projection (`K=4304`) now uses the tensor-core Q5 kernel instead of a CUDA-core fallback.
-- **Power-limit note:** During prefill the card sits at its 250 W power limit, so overlapping work on a second stream does not help; only removing memory traffic and instructions does.
+- **Muse-Glimmer 1.5 30B:** NVFP4 weights on Volta tensor cores, paged INT8 KV cache, FMM-2 long-prompt
+  attention, page-screened decode attention, batched DFlash2 speculative decoding for up to 8 sessions and
+  a tensor-core vision tower.
+- **Shared KV pool:** `--kv-capacity` larger than `--max-context` lets concurrent sessions hold more context
+  in total (useful for text-only servers; see the [guide](docs/muse-glimmer.md#context-and-the-shared-kv-pool)).
+- **Large images:** the vision tower needs about half as much memory for a large image.
+- **Thinking budget:** enforced for Muse-Glimmer; OpenAI chat requests accept `thinking_budget`.
+- **Fair sharing during long prompts:** a short request that starts while a long prompt is being read
+  decodes at full speed between prompt chunks.
+- **Live status:** `/status` and the throughput log report running, prefilling, decoding and waiting
+  requests for Muse-Glimmer.
+- Qwen3.8-27B is unchanged from v4.0.
 
 ## Limits
 
-- One Tesla V100 and one resident model per process (no multi-GPU or weight offload, fixed 1–8 active request lanes).
-- Tuned and measured for Qwen3.8-27B NVFP4 and NVFP4-QAD only.
-- Prefill slows down past about 6K tokens as attention grows with the context; 4.0 did not change the attention kernel.
-- With `--vision` enabled, only 584 MiB of VRAM stays free at the full 262,144-token context.
-- Long greedy outputs can differ from v3.0 after a few hundred tokens because the chunked GDN rounds differently.
+- One Tesla V100 and one model per process.
+- Muse-Glimmer: one request can use at most 1,048,576 tokens, the model's own limit.
+- Muse-Glimmer reads prompts longer than 16,384 tokens with FMM-2, an approximation (512K: 91% of next
+  tokens match exact attention). It can be turned off, at about 7 times the prompt time at 1M.
+- Muse-Glimmer decodes about 5% slower near 1M tokens with `--vision` than without; below 512K there is no
+  difference.
+- A request that arrives while a long prompt is being read waits for the current chunk (up to about 5 s).
+- The Muse-Glimmer thinking budget is not enforced with `--max-concurrency 1`.
 - Under concurrency, the exact greedy text of a request can depend on what it is batched with.
-- All v4.0 measurements were taken with ECC off and the memory clock at 1,053 MHz; a stock card (877 MHz) was not measured.
+- All figures were measured with raised SM and memory clocks and ECC off; a stock card was not measured.
 
 ## Thanks
 
-- [Neroued/ninfer](https://github.com/Neroued/ninfer) — original NInfer engine, artifact container, serving stack and published model artifacts.
-- [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100) — original Tesla V100 (`sm_70`) port, software NVFP4 on Volta tensor cores, quadpair-split-N kernels, load-time prepacking and INT8 paged KV cache.
-- [ddominet/volta-revival-35B](https://github.com/ddominet/volta-revival-35B) — Volta chunked Gated DeltaNet kernels ported into v4.0.
-- [NVIDIA](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4-QAD) and [WarlaxZ](https://huggingface.co/WarlaxZ/Qwen3.8-27B-NVFP4-QAD-NInfer-V100) — Qwen3.8-27B NVFP4 QAD quantization and V100 NInfer v3 artifact packaging.
-- [dnv2003/v100-skinny](https://github.com/dnv2003/v100-skinny) — inspiration for Volta QPN prepacking and fragment layouts.
-- [syv-ai/qwen38-27b-rtx3090](https://github.com/syv-ai/qwen38-27b-rtx3090) — inspiration for context-lookup MTP.
+- [Neroued/ninfer](https://github.com/Neroued/ninfer) — original NInfer engine, artifact container and
+  serving stack.
+- [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100) — original Tesla V100 (`sm_70`) port,
+  software NVFP4 on Volta tensor cores, load-time prepacking and INT8 paged KV cache.
+- [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all) — the NInfer-all artifact format and
+  Muse-Glimmer documentation this port reads; [WaveCut](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all)
+  — the Muse-Glimmer artifact.
+- [ddominet/volta-revival-35B](https://github.com/ddominet/volta-revival-35B) — Volta chunked Gated
+  DeltaNet kernels.
+- [NVIDIA](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4-QAD) and
+  [WarlaxZ](https://huggingface.co/WarlaxZ/Qwen3.8-27B-NVFP4-QAD-NInfer-V100) — Qwen3.8-27B NVFP4 QAD
+  quantization and V100 artifact packaging.
+- [dnv2003/v100-skinny](https://github.com/dnv2003/v100-skinny) — inspiration for Volta QPN prepacking.
+- [syv-ai/qwen38-27b-rtx3090](https://github.com/syv-ai/qwen38-27b-rtx3090) — inspiration for
+  context-lookup MTP.
 
 ## Licence
 
-Apache License 2.0 ([LICENSE](LICENSE)). Model artifacts are derived from [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B), [nvidia/Qwen3.8-27B-NVFP4-QAD](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4-QAD) and [unsloth/Qwen3.8-27B-NVFP4](https://huggingface.co/unsloth/Qwen3.8-27B-NVFP4) (Apache-2.0). Vendored dependencies retain their own licences under `third_party/`.
+Apache License 2.0 ([LICENSE](LICENSE)). Model artifacts keep their own licences: the Muse-Glimmer artifact
+is published under Apache-2.0 and derives from `meta-models/Muse-Glimmer-1.5-30B-NVFP4` (see its model
+card); Qwen3.8-27B artifacts derive from [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) and
+[nvidia/Qwen3.8-27B-NVFP4-QAD](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4-QAD) (Apache-2.0). Vendored
+dependencies retain their own licences under `third_party/`.

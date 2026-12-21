@@ -1,0 +1,147 @@
+# Muse-Glimmer 1.5 30B on the Tesla V100
+
+This page explains how the Muse-Glimmer target works, which settings change speed or accuracy, and how
+VRAM is used. Speed tables are in the [README](../README.md#benchmarks).
+
+## The model
+
+Muse-Glimmer-1.5-30B is a dense 30B model with 52 layers:
+
+- 39 sliding-window layers (2,048 tokens, RoPE) and 13 full-attention layers without position encoding
+  (NoPE, grouped-query attention with 2 KV heads).
+- A vision tower (50 layers) for image input.
+- A 5-layer DFlash2 drafter for speculative decoding.
+
+The model's own limit is 1,048,576 positions (`max_position_embeddings`). Weights are NVFP4. The server
+reads the NInfer-all artifact `Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer`
+([WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all)).
+
+## Recommended server flags
+
+```bash
+./build-v100/apps/ninfer-serve models/Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer \
+  --host 0.0.0.0 --port 8080 \
+  --max-context 1048576 \
+  --max-concurrency 4 --pending-timeout-ms 900000 \
+  --kv-dtype int8 --spec dflash2 --draft-tokens 7 \
+  --preserve-thinking --default-thinking-budget 1024 --default-max-tokens 16384 \
+  --host-kv-mib 2048 --host-state-slots 4 \
+  --vision
+```
+
+Without `--vision`, the server reads text only and uses the 1.7 GiB of the vision tower for larger
+prefill chunks (16,384 instead of 8,192 tokens); free VRAM stays about the same.
+
+## Context and the shared KV pool
+
+`--max-context` is the limit for one request. `--kv-capacity` is the KV pool that all active requests
+share. Each request takes 64-token pages from the pool as it grows; there is no per-request quota, so four
+sessions can use the pool unevenly (for example 600K + 330K + 180K + 90K tokens).
+
+- Without `--kv-capacity`, the pool equals `--max-context` (1,048,576 tokens with the flags above).
+- A larger `--kv-capacity` only enlarges the shared pool; a single request is still limited by
+  `--max-context`, and the model's own limit is 1,048,576 positions.
+- When the active requests need more pages than the pool has, the request that asks for the next page
+  fails with `paged KV pool exhausted`. The other requests continue.
+- Requests that share a prefix (for example the same system prompt) store those pages once.
+
+With `--vision`, the 1M pool leaves room for the prefix cache and for the largest image (4,096 image
+tokens, about 0.9 GiB while it is read). A larger pool has to take that room:
+
+- `--kv-capacity 1245184` with `NINFER_MUSE_VRAM_HEADROOM_MB=512` was tested with four uneven sessions
+  holding 1,168,055 tokens at once and 29 small images (all correct); the highest VRAM use was 31,998 of
+  32,512 MiB. With that setting a 1,400-token image worked but a 3,044-token image (1920×1200) failed
+  with `CUDA error: out of memory`, so use it only for text or small images.
+- A text-only server (no `--vision`) with `NINFER_MUSE_PREFILL_CHUNK=8192` has 5,068 MiB free after
+  loading instead of 3,390 and needs no memory for images, so its pool could grow by about 2.5 GiB
+  (about 370,000 tokens; estimated from these figures, not load-tested). Prefill speed with 8,192-token chunks is the same as with 16,384.
+
+## Thinking
+
+Muse-Glimmer writes its reasoning as a separate `to=self` message before the answer. The server returns it
+as `reasoning_content`.
+
+- `--default-thinking-budget N` caps reasoning for every request.
+- OpenAI chat requests can set `"thinking_budget": N`; Anthropic requests use `thinking.budget_tokens`.
+- At the budget, the server ends the reasoning message and starts the answer itself, so the model answers
+  instead of reasoning on. Speculative decoding continues after the switch.
+- `reasoning_effort` (`low`, `medium`, `xhigh`) sets the reasoning strength the model is told to use.
+
+The budget is enforced when the server runs with `--max-concurrency 2` or more. The single-session mode
+(`--max-concurrency 1`) does not enforce it yet.
+
+## Concurrent requests
+
+Up to 4 requests run at once with the flags above (`--max-concurrency` allows 1 to 8). Later requests wait
+in a queue for up to `--pending-timeout-ms`.
+
+While one request reads a long prompt, the others keep decoding:
+
+- `--decode-share 50` (the default for Muse) gives running streams half of the GPU time during a long
+  prefill.
+- A stream that starts during a long prefill gets its share before the next prompt chunk, so a short reply
+  finishes right after the chunk that was running when it arrived.
+- A request that arrives during a chunk waits for that chunk to finish (up to about 5 s deep into a long
+  prompt).
+
+`GET /status` reports `running`, `prefilling`, `decoding` and `waiting`.
+
+## Speed and accuracy settings
+
+Long prompts use two approximations. Both were measured against exact computation on a 1.84M-token mixed
+corpus (Wikipedia, arXiv, code, chat, Chinese text, CUDA documentation) with `ninfer-muse-bench
+--longctx-eval`. KLD is the divergence of the next-token distribution from the exact one (lower is better).
+
+| Setting | Default | Measured effect |
+|---|---|---|
+| FMM-2 long-prompt attention | on from position 16,384 | 512K: KLD 0.09, 91% same top-1 token. A 1M prompt takes 68 min to read without it, 10 min with it |
+| Decode page screening | 1,024 pages up to 256K, 2,048 above | 512K: KLD 0.014 (2,048) vs 0.050 (1,024); 131K: 0.0004 |
+| FP16-accumulate prefill GEMMs | on | KLD 0.002 |
+| Low-rank prefill MLP (OSF) | off | KLD 0.52 at 512K, can produce NaN; saves about 22% prefill time |
+
+Environment overrides (no rebuild):
+
+| Variable | Meaning |
+|---|---|
+| `NINFER_MUSE_FMM_MIN_POS` | position where FMM-2 starts (default 16384) |
+| `NINFER_MUSE_FMM_BUDGET` | FMM-2 page budget (default 1024; 0 turns FMM-2 off) |
+| `NINFER_MUSE_DECODE_EXACT_PAGES` | decode page budget: `auto` (default), a number, or `0` for dense |
+| `NINFER_MUSE_OSF_RANK`, `NINFER_MUSE_OSF_DOWN_RANK` | turn the low-rank prefill MLP on (for example 1920 / 1536) |
+| `NINFER_MUSE_DECODE_SHARE` | decode share during long prefills, 0 to 90 (default 50) |
+| `NINFER_MUSE_PREFILL_CHUNK` | prefill chunk in tokens |
+| `NINFER_MUSE_VRAM_HEADROOM_MB` | VRAM kept free after the prefix cache (default 1536) |
+
+Prefill is limited by the tensor cores (about 95 TFLOP/s, 84% of the V100's peak), so the time FMM-2 saves
+cannot be won back exactly.
+
+## VRAM
+
+The server prints one `MUSE-MEM` line at startup. With the recommended flags (MiB):
+
+| Part | MiB |
+|---|---:|
+| Model weights | 14,947 |
+| Vision tower | 1,656 |
+| DFlash2 drafter | 1,784 |
+| Full-attention KV pool (1,048,576 tokens, INT8) and page bounds | 7,592 |
+| Sliding-window state, FMM-2 index, drafter KV and activations | 1,035 |
+| Activations and GEMM workspace | 1,753 |
+| CUDA context, cuBLAS and other buffers | 355 |
+| Free after loading | 3,390 |
+| **Total (Tesla V100 32 GB)** | **32,512** |
+
+Of the free 3,390 MiB, the prefix cache takes up to 1,536 as it fills, and reading the largest image needs
+about 900 more for a moment. The vision tower runs its MLP in chunks of 2,048 patches so that a large image
+needs about half as much memory as before; results are the same up to floating-point rounding.
+
+One token of full-attention context costs 6,760 bytes (13 layers × 520 bytes). With `--vision`, the prefill
+chunk is 8,192 tokens; text-only servers use 16,384 tokens, which needs about 1.6 GiB more for activations
+and the sliding-window ring.
+
+## Tools
+
+`ninfer-muse-bench` (built in `apps/`) runs needle tests, perplexity, throughput tests and the long-context
+accuracy harness:
+
+- `--longctx-eval FILE` records next-token log-probabilities at 131K, 512K and about 1M tokens.
+- `--kld-compare A B` compares two such records (KLD, top-1 agreement, NLL).

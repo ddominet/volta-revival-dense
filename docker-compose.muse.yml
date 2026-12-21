@@ -1,0 +1,61 @@
+# Muse-Glimmer 1.5 30B on one Tesla V100 (volta-revival-dense v5.0).
+#
+#   mkdir -p models
+#   hf download WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all \
+#     Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer --local-dir models
+#   docker compose -f docker-compose.muse.yml up -d
+#
+# 1,048,576 tokens per request and in the KV pool shared by 4 sessions, image input.
+# Requires the NVIDIA Container Toolkit. Override any variable below in a .env file.
+services:
+  ninfer-muse:
+    image: ${NINFER_IMAGE:-ghcr.io/ddominet/volta-revival-dense:latest}
+    build:
+      context: .
+    restart: unless-stopped
+    ports:
+      - "${NINFER_PORT:-8080}:8080"
+    volumes:
+      - "${NINFER_MODELS:-./models}:/models:ro"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${NINFER_GPU:-0}"]
+              capabilities: [gpu]
+    command:
+      - ninfer-serve
+      - /models/${NINFER_MODEL:-Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --max-context
+      - "${NINFER_MAX_CONTEXT:-1048576}"
+      - --max-concurrency
+      - "${NINFER_MAX_CONCURRENCY:-4}"
+      - --pending-timeout-ms
+      - "900000"
+      - --kv-dtype
+      - int8
+      - --spec
+      - dflash2
+      - --draft-tokens
+      - "7"
+      - --preserve-thinking
+      - --default-thinking-budget
+      - "${NINFER_THINKING_BUDGET:-1024}"
+      - --default-max-tokens
+      - "16384"
+      - --host-kv-mib
+      - "2048"
+      - --host-state-slots
+      - "4"
+      - --vision
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q ' 200 ' <&3"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 180s
