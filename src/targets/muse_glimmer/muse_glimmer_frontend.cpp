@@ -1006,7 +1006,27 @@ void MuseStreamDecoder::parse_atem_buffer() {
         }
         std::string name = tool_recipient_;
         if (name.rfind("functions.", 0) == 0) { name = name.substr(10); }
-        const Json args = Json::parse(body, nullptr, false);
+        Json args = Json::parse(body, nullptr, false);
+        if (args.is_discarded() && !body.empty()) {
+            // YAML-style arguments, one `key: value` per line (file_path: api.py); each value is read as JSON
+            // when it parses, else kept as a string. Any other line means this is not an argument list.
+            static const std::regex kv_re(R"re(^\s*([A-Za-z_][A-Za-z0-9_\-]*)\s*:\s?(.*?)\s*$)re");
+            Json kv = Json::object();
+            bool all_lines = true;
+            std::size_t start = 0;
+            while (start <= body.size()) {
+                std::size_t nl = body.find('\n', start);
+                if (nl == std::string::npos) { nl = body.size(); }
+                const std::string line = body.substr(start, nl - start);
+                start = nl + 1;
+                if (line.find_first_not_of(" \t\r") == std::string::npos) { continue; }
+                std::smatch m;
+                if (!std::regex_match(line, m, kv_re)) { all_lines = false; break; }
+                const Json v = Json::parse(m[2].str(), nullptr, false);
+                kv[m[1].str()] = v.is_discarded() ? Json(m[2].str()) : v;
+            }
+            if (all_lines && !kv.empty()) { args = std::move(kv); }
+        }
         if (!name.empty() && name != "tool" && !args.is_discarded() && args.is_object()) {
             tool_calls_.push_back(GeneratedToolCall{std::move(name), args.dump()});
             tool_diag_.structured_call_count++;
