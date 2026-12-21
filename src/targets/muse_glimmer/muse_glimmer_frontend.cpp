@@ -964,6 +964,28 @@ void MuseStreamDecoder::parse_atem_buffer() {
             tool_diag_.structured_call_count++;
         }
     }
+    if (tool_calls_.size() == calls_before && !recipient.empty() && recipient != "tool") {
+        // Bare parameters addressed to a tool (to=<tool> then <atem:parameter name="k">v</atem:parameter> ...,
+        // with no invoke/function wrapper) are that tool's call.
+        Json args_obj = Json::object();
+        for (auto pit = std::sregex_iterator(tool_buf_.begin(), tool_buf_.end(), param_re);
+             pit != std::sregex_iterator(); ++pit) {
+            const std::string key = attr_name((*pit)[1].str());
+            if (key.empty()) { continue; }
+            const std::string val = (*pit)[2].str();
+            const Json parsed = Json::parse(val, nullptr, false);
+            if (!parsed.is_discarded()) {
+                args_obj[key] = parsed;
+            } else {
+                args_obj[key] = val;
+            }
+        }
+        if (!args_obj.empty()) {
+            tool_diag_.marker_seen = true;
+            tool_calls_.push_back(GeneratedToolCall{recipient, args_obj.dump()});
+            tool_diag_.structured_call_count++;
+        }
+    }
     if (tool_calls_.size() == calls_before) {
         // The system prompt names the tool as the recipient ("to=[func_name]"). A body of plain JSON arguments
         // (optionally in a ``` fence) is that tool's call; anything else is reported instead of being dropped.
