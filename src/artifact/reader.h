@@ -145,6 +145,8 @@ public:
     const ArtifactIdentity& identity() const noexcept;
     const std::vector<ObjectDescriptor>& objects() const noexcept;
     const ObjectDescriptor* find(std::string_view name) const noexcept;
+    // v4 artifacts: the JSON metadata section (components and their configs) as stored; empty otherwise.
+    const std::string& metadata_json() const noexcept;
 
     std::uint64_t file_bytes() const noexcept;
     std::uint64_t payload_offset() const noexcept;

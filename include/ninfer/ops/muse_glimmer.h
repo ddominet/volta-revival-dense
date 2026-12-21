@@ -76,11 +76,13 @@ void fused_nvfp4_embed_and_prenorm(const std::int32_t* token_ids, int num_tokens
 //    r_new = residual + rms_norm(sublayer_out, post_norm, post_eps)
 //    x_next = rms_norm(r_new, next_pre_norm, pre_eps)
 //    writes r_new -> residual_f32 (in-place) AND dynamic power-of-two pre-scaled x_next -> x_scaled_f16 + inv_sx!
+//    With ablate_dir (unit FP32 [hidden]), sublayer_out is first replaced by o - ablate_strength * v * (v . o).
 void fused_sandwich_norm_prescale(const half* sublayer_out_f16, float* residual_f32,
                                   const float* post_norm_w, float post_eps,
                                   const float* next_pre_norm_w, float pre_eps,
                                   half* x_scaled_f16, float* inv_sx, int hidden, int num_tokens,
-                                  cudaStream_t stream, bool force_prescale = false);
+                                  cudaStream_t stream, bool force_prescale = false,
+                                  const float* ablate_dir = nullptr, float ablate_strength = 0.0f);
 
 // 3. Fused QK-norm (weightless FP32, eps=1e-5) + optional NeoX RoPE (theta=500000) + KV cache append.
 //    Input qkvg is [num_tokens, 8704] (row-major per token: Q[4096], K[256], V[256], G[4096]).

@@ -6,6 +6,9 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "ninfer/ops/muse_dflash2.h"
+#include <nlohmann/json.hpp>
+#include <string_view>
+#include <cstdlib>
 #include "ninfer/ops/muse_nope_fmm.h"
 #include "ninfer/ops/muse_osf_mlp.h"
 #include "ninfer/ops/muse_vision.h"
@@ -142,6 +145,12 @@ struct LayerWeights {
     const float* post_attention_norm = nullptr;
     const float* ffn_norm            = nullptr;
     const float* post_ffn_norm       = nullptr;
+    // Directional ablation (the artifact's `ablation` component, if loaded): unit FP32 [6656] directions
+    // removed from the attention and MLP outputs before their post norms. Null = none.
+    const float* ablate_attn = nullptr;
+    const float* ablate_mlp  = nullptr;
+    float ablate_attn_s      = 0.0f;
+    float ablate_mlp_s       = 0.0f;
 };
 
 struct CudaEventPair {
@@ -503,6 +512,47 @@ struct MuseGlimmerRunner::Impl {
             lidx[l].post_ffn    = add_req(p + "post_ffn_norm");
         }
 
+        // Optional `ablation` component (e.g. an uncensored release): one unit FP32 direction per layer and
+        // sublayer, strengths in the component's config. NINFER_MUSE_ABLATION=0 ignores it (A/B runs).
+        std::array<std::size_t, Cfg::kLayers> abl_attn_idx{}, abl_mlp_idx{};
+        std::array<float, Cfg::kLayers> abl_attn_s{}, abl_mlp_s{};
+        bool use_ablation = false;
+        if (reader.find("ablation/layers/0/attention") != nullptr) {
+            const char* env = std::getenv("NINFER_MUSE_ABLATION");
+            use_ablation    = !(env != nullptr && std::string_view(env) == "0");
+            if (!use_ablation) {
+                std::fprintf(stderr, "[muse] ablation component present but NINFER_MUSE_ABLATION=0: not applied\n");
+            }
+        }
+        if (use_ablation) {
+            abl_attn_s.fill(1.0f);
+            abl_mlp_s.fill(1.0f);
+            const auto meta = nlohmann::json::parse(reader.metadata_json(), nullptr, false);
+            if (!meta.is_discarded() && meta.contains("components") && meta["components"].contains("ablation")) {
+                const auto& cfg = meta["components"]["ablation"].value("config", nlohmann::json::object());
+                auto read_strengths = [&](const char* key, std::array<float, Cfg::kLayers>& out) {
+                    if (!cfg.contains(key)) { return; }
+                    const auto& a = cfg[key];
+                    if (!a.is_array() || a.size() != static_cast<std::size_t>(Cfg::kLayers)) {
+                        throw std::runtime_error(std::string("Muse ablation: config ") + key + " must list one value per layer");
+                    }
+                    for (int l = 0; l < Cfg::kLayers; ++l) { out[l] = a[l].get<float>(); }
+                };
+                read_strengths("attention_strength", abl_attn_s);
+                read_strengths("mlp_strength", abl_mlp_s);
+            }
+            for (int l = 0; l < Cfg::kLayers; ++l) {
+                const std::string p = "ablation/layers/" + std::to_string(l) + "/";
+                abl_attn_idx[l] = add_req(p + "attention");
+                abl_mlp_idx[l]  = add_req(p + "mlp");
+                for (const std::size_t i : {abl_attn_idx[l], abl_mlp_idx[l]}) {
+                    if (plan[i].desc->bytes != static_cast<std::uint64_t>(Cfg::kHidden) * sizeof(float)) {
+                        throw std::runtime_error("Muse ablation: " + plan[i].name + " is not an FP32 [6656] vector");
+                    }
+                }
+            }
+        }
+
         // Compute contiguous GPU arena layout (256B aligned)
         std::size_t cursor = 0;
         for (auto& tp : plan) {
@@ -584,6 +634,19 @@ struct MuseGlimmerRunner::Impl {
             layers[l].post_attention_norm = bind_f32(lidx[l].post_attn);
             layers[l].ffn_norm            = bind_f32(lidx[l].ffn_norm);
             layers[l].post_ffn_norm       = bind_f32(lidx[l].post_ffn);
+            if (use_ablation) {
+                layers[l].ablate_attn   = bind_f32(abl_attn_idx[l]);
+                layers[l].ablate_mlp    = bind_f32(abl_mlp_idx[l]);
+                layers[l].ablate_attn_s = abl_attn_s[l];
+                layers[l].ablate_mlp_s  = abl_mlp_s[l];
+            }
+        }
+        if (use_ablation) {
+            std::fprintf(stderr, "[muse] ablation: %d layers x attention + mlp directions applied (strength attn %.3g..%.3g, mlp %.3g..%.3g)\n",
+                         Cfg::kLayers, *std::min_element(abl_attn_s.begin(), abl_attn_s.end()),
+                         *std::max_element(abl_attn_s.begin(), abl_attn_s.end()),
+                         *std::min_element(abl_mlp_s.begin(), abl_mlp_s.end()),
+                         *std::max_element(abl_mlp_s.begin(), abl_mlp_s.end()));
         }
 
         const auto t_read_end = Clock::now();
@@ -2147,7 +2210,7 @@ struct MuseGlimmerRunner::Impl {
                 mg::fused_sandwich_norm_prescale(d_proj_out, d_residual, lw.post_attention_norm,
                                                  Cfg::kPostNormEps, lw.ffn_norm, Cfg::kRmsEps,
                                                  d_x_scaled, d_inv_sx, Cfg::kHidden, num_tokens,
-                                                 device.stream);
+                                                 device.stream, false, lw.ablate_attn, lw.ablate_attn_s);
                 mg::nvfp4_fused_swiglu_prescale(d_x_scaled, d_inv_sx, lw.mlp_gate_up, d_mlp_h,
                                                 d_inv_sx, num_tokens, workspace_buf->p,
                                                 workspace_bytes, device.stream);
@@ -2158,7 +2221,7 @@ struct MuseGlimmerRunner::Impl {
                 mg::fused_sandwich_norm_prescale(d_proj_out, d_residual, lw.post_ffn_norm,
                                                  Cfg::kPostNormEps, next_norm, Cfg::kRmsEps,
                                                  d_x_scaled, d_inv_sx, Cfg::kHidden, num_tokens,
-                                                 device.stream, is_last);
+                                                 device.stream, is_last, lw.ablate_mlp, lw.ablate_mlp_s);
                 if (capture_taps && dflash_loaded) {
                     for (int ti = 0; ti < 5; ++ti) {
                         if (l == DfCfg::kTargetTapLayers[ti]) {
@@ -2609,7 +2672,7 @@ struct MuseGlimmerRunner::Impl {
             mg::fused_sandwich_norm_prescale(d_proj_out, d_residual, lw.post_attention_norm,
                                              Cfg::kPostNormEps, lw.ffn_norm, Cfg::kRmsEps,
                                              d_x_scaled, d_inv_sx, Cfg::kHidden, num_tokens,
-                                             device.stream);
+                                             device.stream, false, lw.ablate_attn, lw.ablate_attn_s);
             mark_b(timing->norm1_ms);
 
             // Fused MLP Gate+Up SwiGLU + pow2 prescale
@@ -2711,7 +2774,7 @@ struct MuseGlimmerRunner::Impl {
             mg::fused_sandwich_norm_prescale(d_proj_out, d_residual, lw.post_ffn_norm,
                                              Cfg::kPostNormEps, next_norm, Cfg::kRmsEps, d_x_scaled,
                                              d_inv_sx, Cfg::kHidden, num_tokens, device.stream,
-                                             is_last);
+                                             is_last, lw.ablate_mlp, lw.ablate_mlp_s);
             mark_b(timing->norm2_ms);
 
             // Capture DFlash2 target taps (0-based layers {1, 13, 25, 37, 49} post-FFN residual!)
@@ -4258,7 +4321,7 @@ void MuseGlimmerRunner::analyze_nope_layers(const std::vector<std::int32_t>& tok
         mg::fused_sandwich_norm_prescale(impl_->d_proj_out, impl_->d_residual,
                                          lw.post_attention_norm, Cfg::kPostNormEps, lw.ffn_norm,
                                          Cfg::kRmsEps, impl_->d_x_scaled, impl_->d_inv_sx,
-                                         Cfg::kHidden, kProbeQ, impl_->device.stream);
+                                         Cfg::kHidden, kProbeQ, impl_->device.stream, false, lw.ablate_attn, lw.ablate_attn_s);
         mg::nvfp4_fused_w4a16_prefill_swiglu(impl_->d_x_scaled, lw.mlp_gate_up, impl_->d_mlp_h,
                                              impl_->d_inv_sx, kProbeQ, impl_->device.stream);
         mg::nvfp4_fused_w4a16_prefill_gemm(impl_->d_mlp_h, lw.mlp_down, impl_->d_proj_out, kProbeQ,
@@ -4268,7 +4331,7 @@ void MuseGlimmerRunner::analyze_nope_layers(const std::vector<std::int32_t>& tok
         mg::fused_sandwich_norm_prescale(impl_->d_proj_out, impl_->d_residual, lw.post_ffn_norm,
                                          Cfg::kPostNormEps, next_norm, Cfg::kRmsEps,
                                          impl_->d_x_scaled, impl_->d_inv_sx, Cfg::kHidden, kProbeQ,
-                                         impl_->device.stream, is_last);
+                                         impl_->device.stream, is_last, lw.ablate_mlp, lw.ablate_mlp_s);
     }
     CUDA_CHECK(cudaStreamSynchronize(impl_->device.stream));
 
@@ -4730,7 +4793,7 @@ void MuseGlimmerRunner::analyze_mlp_layers(const std::vector<std::int32_t>& toke
                                    Cfg::kQuerySize, 8, d.device.stream, nullptr, 0);
         mg::fused_sandwich_norm_prescale(d.d_proj_out, d.d_residual, lw.post_attention_norm,
                                          Cfg::kPostNormEps, lw.ffn_norm, Cfg::kRmsEps, d.d_x_scaled,
-                                         d.d_inv_sx, Cfg::kHidden, T, d.device.stream);
+                                         d.d_inv_sx, Cfg::kHidden, T, d.device.stream, false, lw.ablate_attn, lw.ablate_attn_s);
         mg::nvfp4_dequant_interleaved_gate_up_to_fp16(lw.mlp_gate_up, w_buf0, d.device.stream);
         mg::cutlass_sm70_fp16_interleaved_swiglu(d.d_x_scaled, w_buf0, d.d_mlp_h, d.d_inv_sx, T,
                                                  Cfg::kIntermediate, Cfg::kHidden, 8,
@@ -4762,7 +4825,7 @@ void MuseGlimmerRunner::analyze_mlp_layers(const std::vector<std::int32_t>& toke
         const float* next_norm = is_last ? d.final_norm : d.layers[l + 1].input_norm;
         mg::fused_sandwich_norm_prescale(d.d_proj_out, d.d_residual, lw.post_ffn_norm,
                                          Cfg::kPostNormEps, next_norm, Cfg::kRmsEps, d.d_x_scaled,
-                                         d.d_inv_sx, Cfg::kHidden, T, d.device.stream, is_last);
+                                         d.d_inv_sx, Cfg::kHidden, T, d.device.stream, is_last, lw.ablate_mlp, lw.ablate_mlp_s);
     }
 }
 

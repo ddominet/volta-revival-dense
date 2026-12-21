@@ -555,6 +555,8 @@ struct Reader::Impl {
         } catch (const Json::exception& error) {
             throw ArtifactError(std::string("invalid v4 JSON section: ") + error.what());
         }
+        metadata_json.assign(reinterpret_cast<const char*>(dir + sections[9].offset),
+                             static_cast<std::size_t>(sections[9].length));
         std::string raw_model_id;
         if (meta.contains("metadata") && meta.at("metadata").is_object() &&
             meta.at("metadata").contains("name")) {
@@ -1039,6 +1041,7 @@ struct Reader::Impl {
 
     MappedFile file;
     ArtifactIdentity identity;
+    std::string metadata_json; // v4: the JSON metadata section as stored; empty for v2/v3
     std::vector<ObjectDescriptor> entries;
     std::unordered_map<std::string, std::size_t, TransparentStringHash, std::equal_to<>> index;
     std::uint64_t payload_start = 0;
@@ -1053,6 +1056,8 @@ Reader& Reader::operator=(Reader&&) noexcept = default;
 const ArtifactIdentity& Reader::identity() const noexcept { return impl_->identity; }
 
 const std::vector<ObjectDescriptor>& Reader::objects() const noexcept { return impl_->entries; }
+
+const std::string& Reader::metadata_json() const noexcept { return impl_->metadata_json; }
 
 const ObjectDescriptor* Reader::find(std::string_view name) const noexcept {
     const auto it = impl_->index.find(name);

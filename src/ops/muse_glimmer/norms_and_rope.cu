@@ -224,7 +224,8 @@ __global__ void fused_sandwich_norm_prescale_kernel(
     const half* __restrict__ sublayer_out, float* __restrict__ residual,
     const float* __restrict__ post_norm_w, float post_eps,
     const float* __restrict__ next_pre_norm_w, float pre_eps,
-    half* __restrict__ x_scaled_f16, float* __restrict__ inv_sx) {
+    half* __restrict__ x_scaled_f16, float* __restrict__ inv_sx,
+    const float* __restrict__ ablate_dir, float ablate_strength) {
     static_assert(kHidden % (128 * 4) == 0);
     constexpr int kQuads = kHidden / (128 * 4); // 13 for hidden=6656
     __shared__ float smem[4];
@@ -251,6 +252,40 @@ __global__ void fused_sandwich_norm_prescale_kernel(
         sum_sq_o       = fmaf(a.y, a.y, sum_sq_o);
         sum_sq_o       = fmaf(b.x, b.x, sum_sq_o);
         sum_sq_o       = fmaf(b.y, b.y, sum_sq_o);
+    }
+
+    // Directional ablation (an artifact's `ablation` component): o <- o - s * v * (v . o) with a unit v,
+    // in FP32 on the sublayer output before its post norm. Without a direction this is skipped entirely.
+    if (ablate_dir != nullptr) {
+        const auto* v_q = reinterpret_cast<const float4*>(ablate_dir);
+        float dot       = 0.0f;
+#pragma unroll
+        for (int r = 0; r < kQuads; ++r) {
+            const float4 v = v_q[tid + r * 128];
+            const float4 o = o_vals[r];
+            dot = fmaf(o.x, v.x, dot);
+            dot = fmaf(o.y, v.y, dot);
+            dot = fmaf(o.z, v.z, dot);
+            dot = fmaf(o.w, v.w, dot);
+        }
+        __syncthreads();
+        const float k = ablate_strength * block_reduce_sum_128(dot, smem);
+        __syncthreads();
+        sum_sq_o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < kQuads; ++r) {
+            const float4 v = v_q[tid + r * 128];
+            float4 o       = o_vals[r];
+            o.x = fmaf(-k, v.x, o.x);
+            o.y = fmaf(-k, v.y, o.y);
+            o.z = fmaf(-k, v.z, o.z);
+            o.w = fmaf(-k, v.w, o.w);
+            o_vals[r] = o;
+            sum_sq_o = fmaf(o.x, o.x, sum_sq_o);
+            sum_sq_o = fmaf(o.y, o.y, sum_sq_o);
+            sum_sq_o = fmaf(o.z, o.z, sum_sq_o);
+            sum_sq_o = fmaf(o.w, o.w, sum_sq_o);
+        }
     }
 
     const float inv_rms_post =
@@ -551,7 +586,8 @@ void fused_sandwich_norm_prescale(const half* sublayer_out_f16, float* residual_
                                   const float* post_norm_w, float post_eps,
                                   const float* next_pre_norm_w, float pre_eps,
                                   half* x_scaled_f16, float* inv_sx, int hidden, int num_tokens,
-                                  cudaStream_t stream, bool force_prescale) {
+                                  cudaStream_t stream, bool force_prescale,
+                                  const float* ablate_dir, float ablate_strength) {
     if (hidden != 6656) {
         throw std::invalid_argument("fused_sandwich_norm_prescale: expected hidden=6656");
     }
@@ -559,11 +595,11 @@ void fused_sandwich_norm_prescale(const half* sublayer_out_f16, float* residual_
     if (prescale) {
         fused_sandwich_norm_prescale_kernel<6656, true><<<num_tokens, 128, 0, stream>>>(
             sublayer_out_f16, residual_f32, post_norm_w, post_eps, next_pre_norm_w, pre_eps,
-            x_scaled_f16, inv_sx);
+            x_scaled_f16, inv_sx, ablate_dir, ablate_strength);
     } else {
         fused_sandwich_norm_prescale_kernel<6656, false><<<num_tokens, 128, 0, stream>>>(
             sublayer_out_f16, residual_f32, post_norm_w, post_eps, next_pre_norm_w, pre_eps,
-            x_scaled_f16, inv_sx);
+            x_scaled_f16, inv_sx, ablate_dir, ablate_strength);
     }
     CUDA_CHECK(cudaGetLastError());
 }
