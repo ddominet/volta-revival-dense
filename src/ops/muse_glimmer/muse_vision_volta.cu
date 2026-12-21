@@ -849,8 +849,16 @@ void run_muse_vision_tower(cublasHandle_t cublas, const VisionTowerWeights& weig
     const std::size_t sz_q       = sz_h;
     const std::size_t sz_k       = sz_h;
     const std::size_t sz_v       = sz_h;
-    const std::size_t sz_mlp_f32 = static_cast<std::size_t>(N) * Inter * sizeof(float);
-    const std::size_t sz_mlp_f16 = static_cast<std::size_t>(N) * Inter * sizeof(half);
+    // The MLP runs in chunks of at most kMlpRows patches: its FP32/FP16 intermediates were two
+    // thirds of the workspace (about 0.9 GiB for a 4,096-token image). Rows are independent, so
+    // chunking is exact; images of up to kMlpRows patches run the same GEMM shapes as before.
+    constexpr int kMlpRows       = 2048;
+    const int mlp_rows           = std::min(N, kMlpRows);
+    const bool mlp_chunked       = N > kMlpRows;
+    const std::size_t sz_mlp_f32 = static_cast<std::size_t>(mlp_rows) * Inter * sizeof(float);
+    const std::size_t sz_mlp_f16 = static_cast<std::size_t>(mlp_rows) * Inter * sizeof(half);
+    // Chunked MLP keeps fc2's dequantized weights next to fc1's for the whole layer.
+    const std::size_t sz_w2      = mlp_chunked ? static_cast<std::size_t>(D) * Inter * sizeof(half) : 0;
     const std::size_t sz_unsc    = static_cast<std::size_t>(N) * sizeof(float);
     const std::size_t sz_merg    = static_cast<std::size_t>(N_merged) * OutH * sizeof(half);
     const std::size_t sz_a1      = static_cast<std::size_t>(N_merged) * ProjH * sizeof(half);
@@ -878,7 +886,8 @@ void run_muse_vision_tower(cublasHandle_t cublas, const VisionTowerWeights& weig
     const std::size_t off_pos   = align256(off_rev + sz_idx);
     const std::size_t off_wtile = align256(off_pos + sz_pos);
     const std::size_t off_ftile = align256(off_wtile + sz_wtile);
-    const std::size_t total_ws  = align256(off_ftile + sz_ftile);
+    const std::size_t off_w2    = align256(off_ftile + sz_ftile);
+    const std::size_t total_ws  = align256(off_w2 + sz_w2);
 
     std::uint8_t* ws = nullptr;
     VIS_CUDA_CHECK(cudaMalloc(&ws, total_ws));
@@ -1010,14 +1019,28 @@ void run_muse_vision_tower(cublasHandle_t cublas, const VisionTowerWeights& weig
         // 4g. NVFP4 MLP fc1: [N, 1536] @ [8960, 1536]^T -> FP32 d_mlp_f32 + bias + exact GELU + pow2 FP16 scale!
         nvfp4_dequant_qpn64_to_fp16(lw.fc1, w_fp16_stage, /*row_step=*/1, /*tile_begin=*/0, Inter,
                                     stream);
-        gemm_fp16_nt_f32out(cublas, d_h, w_fp16_stage, d_mlp_f32, N, Inter, D, stream);
-        vision_fc1_bias_gelu_pow2_f32_to_f16_kernel<<<N, 256, 0, stream>>>(
-            d_mlp_f32, lw.fc1_bias, d_mlp, d_unsc, N, Inter);
-        if (l == 0) { dbg_f16("L0_mlp_h", d_mlp, static_cast<std::size_t>(N) * Inter); }
+        if (!mlp_chunked) {
+            gemm_fp16_nt_f32out(cublas, d_h, w_fp16_stage, d_mlp_f32, N, Inter, D, stream);
+            vision_fc1_bias_gelu_pow2_f32_to_f16_kernel<<<N, 256, 0, stream>>>(
+                d_mlp_f32, lw.fc1_bias, d_mlp, d_unsc, N, Inter);
+            if (l == 0) { dbg_f16("L0_mlp_h", d_mlp, static_cast<std::size_t>(N) * Inter); }
 
-        // 4h. MXFP8 MLP fc2: [N, 8960] @ [1536, 8960]^T -> FP32 d_xtmp + unscale + bias + FP32 residual!
-        dequant_mxfp8_to_fp16(lw.fc2, w_fp16_stage, stream);
-        gemm_fp16_nt_f32out(cublas, d_mlp, w_fp16_stage, d_xtmp, N, D, Inter, stream);
+            // 4h. MXFP8 MLP fc2: [N, 8960] @ [1536, 8960]^T -> FP32 d_xtmp + unscale + bias + FP32 residual!
+            dequant_mxfp8_to_fp16(lw.fc2, w_fp16_stage, stream);
+            gemm_fp16_nt_f32out(cublas, d_mlp, w_fp16_stage, d_xtmp, N, D, Inter, stream);
+        } else {
+            half* w2 = reinterpret_cast<half*>(ws + off_w2);
+            dequant_mxfp8_to_fp16(lw.fc2, w2, stream);
+            for (int r0 = 0; r0 < N; r0 += kMlpRows) {
+                const int rn = std::min(kMlpRows, N - r0);
+                gemm_fp16_nt_f32out(cublas, d_h + static_cast<std::size_t>(r0) * D, w_fp16_stage,
+                                    d_mlp_f32, rn, Inter, D, stream);
+                vision_fc1_bias_gelu_pow2_f32_to_f16_kernel<<<rn, 256, 0, stream>>>(
+                    d_mlp_f32, lw.fc1_bias, d_mlp, d_unsc + r0, rn, Inter);
+                gemm_fp16_nt_f32out(cublas, d_mlp, w2, d_xtmp + static_cast<std::size_t>(r0) * D, rn, D,
+                                    Inter, stream);
+            }
+        }
         {
             const int tot = N * D;
             vision_bias_residual_f32_kernel<<<(tot + 255) / 256, 256, 0, stream>>>(
