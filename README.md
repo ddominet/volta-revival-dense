@@ -2,31 +2,63 @@
 
 **Muse-Glimmer 1.5 30B and Qwen3.8-27B on one Tesla V100.** This C++/CUDA inference server runs **Muse-Glimmer 1.5 30B** with a **1,048,576-token context** and **Qwen3.8-27B** with a **262,144-token context** on a single NVIDIA Tesla V100 32 GB (`sm_70`). It serves text and images through OpenAI- and Anthropic-compatible HTTP APIs and a local CLI.
 
-This repository is version 5.0.4 of volta-revival-dense (until 5.0 named volta-revival-27B, and before 4.0 ninfer-v100-fast), forked from [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100), which ported [Neroued/ninfer](https://github.com/Neroued/ninfer) to the V100. Version 5.0 adds Muse-Glimmer 1.5 30B, read from the NInfer-all artifact format of [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all). Qwen3.8-27B serving is unchanged from 4.0; the v4.0 README, with its Qwen3.8-27B benchmark tables, is kept at [docs/history/README-v4.0.md](docs/history/README-v4.0.md). The sibling Qwen4 project is [ddominet/volta-revival-35B](https://github.com/ddominet/volta-revival-35B).
+This repository is version 5.1.0 of volta-revival-dense (until 5.0 named volta-revival-27B, and before 4.0 ninfer-v100-fast), forked from [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100), which ported [Neroued/ninfer](https://github.com/Neroued/ninfer) to the V100. Version 5.0 added Muse-Glimmer 1.5 30B, read from the NInfer-all artifact format of [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all); version 5.1 makes its long prompts [almost lossless](#accuracy). Qwen3.8-27B serving is unchanged from 4.0; the v4.0 README, with its Qwen3.8-27B benchmark tables, is kept at [docs/history/README-v4.0.md](docs/history/README-v4.0.md). The sibling Qwen4 project is [ddominet/volta-revival-35B](https://github.com/ddominet/volta-revival-35B).
 
-Version `5.0`. [Muse-Glimmer guide](docs/muse-glimmer.md) · [Qwen3.8-27B benchmarks (v4.0)](docs/history/README-v4.0.md) · [Documentation](docs/README.md) · [HTTP serving](docs/serving.md) · [CLI guide](docs/cli.md)
+Version `5.1`. [Muse-Glimmer guide](docs/muse-glimmer.md) · [Release notes](docs/release-notes/RELEASE_NOTES_5.1.md) · [Qwen3.8-27B benchmarks (v4.0)](docs/history/README-v4.0.md) · [Documentation](docs/README.md) · [Notes for LLM agents](docs/llm-notes.md) · [HTTP serving](docs/serving.md) · [CLI guide](docs/cli.md)
+
+**Almost lossless up to 1M tokens.** Against the same weights reading every token exactly, 97–99% of next tokens are the same, every token copied from far back in the prompt is the same, and 29 of 30 facts hidden in a 975K-token document are found (exact reading finds the same 29). A 1M prompt takes 13 minutes, or 11 with the optional [ridge fill](#ridge-fill-optional); see [Recall](#recall) and [Accuracy](#accuracy).
 
 ## Benchmarks
 
-All Muse-Glimmer figures below were measured on one Tesla V100-PCIe-32GB with CUDA 12.8, ECC off, the SM clock at 1,530 MHz and the memory clock at 1,107 MHz (stock 1,380 MHz and 877 MHz) and the power limit at 250 W. A stock card was not measured. The server used the [recommended flags](#serve): NInfer-all NVFP4 artifact, DFlash2 `K=7`, INT8 KV cache, 1,048,576 context, 4 sessions and `--vision`.
+All Muse-Glimmer figures below were measured on one Tesla V100-PCIe-32GB with CUDA 12.8, ECC off, the SM clock at 1,290 MHz and the memory clock at 1,107 MHz (stock 1,380 MHz and 877 MHz) and the power limit at 250 W. A stock card was not measured. The server used the [recommended flags](#serve) and default settings, without [ridge fill](#ridge-fill-optional) unless a column says so: uncensored NInfer-all NVFP4 artifact, DFlash2 `K=7`, INT8 KV cache, 1,048,576 context, 4 sessions and `--vision`. The numbers are lower than in 5.0 for two reasons: 5.0 was measured at an SM clock of 1,530 MHz, while 1,290 MHz is the clock at which this card passed a long check for calculation errors, and 5.1 reads long prompts more thoroughly.
 
 The client is [`tools/bench/run_muse_glimmer_bench.py`](tools/bench/run_muse_glimmer_bench.py): cold prompts of WikiText-2 test text over HTTP with one fact placed in the middle, greedy decoding, thinking off, 256 output tokens per request, one request per row. Every answer repeated the fact correctly.
 
 ### Prompt processing by context length
 
-| Prompt (tokens) | tok/s | Time to first token |
-|---|---:|---:|
-| 2K (2,080) | 1,641 | 1.3 s |
-| 8K (7,929) | 1,725 | 4.6 s |
-| 15K (15,130) | 1,727 | 8.8 s |
-| 30K (29,513) | 1,703 | 17.3 s |
-| 60K (58,189) | 1,698 | 34.3 s |
-| 121K (117,778) | 1,703 | 1.2 min |
-| 261K (253,553) | 1,692 | 2.5 min |
-| 512K (486,363) | 1,689 | 4.8 min |
-| 1M (961,501) | 1,659 | 9.7 min |
+| Prompt (tokens) | tok/s | With ridge fill, tok/s | Gain | Time to first token | With ridge fill |
+|---|---:|---:|---:|---:|---:|
+| 2K (2,079) | 1,515 | 1,493 | same | 1.4 s | 1.4 s |
+| 8K (7,924) | 1,616 | 1,615 | same | 4.9 s | 4.9 s |
+| 15K (15,126) | 1,624 | **1,935** | +19% | 9.3 s | **7.8 s** |
+| 30K (29,515) | 1,532 | **1,857** | +21% | 19.3 s | **15.9 s** |
+| 60K (58,191) | 1,444 | **1,778** | +23% | 40.3 s | **32.7 s** |
+| 121K (117,781) | 1,307 | **1,585** | +21% | 1.5 min | **1.2 min** |
+| 261K (253,554) | 1,252 | **1,521** | +22% | 3.4 min | **2.8 min** |
+| 512K (486,356) | 1,231 | **1,493** | +21% | 6.6 min | **5.4 min** |
+| 1M (961,500) | 1,192 | **1,444** | +21% | 13.4 min | **11.1 min** |
 
-Prompt processing stays at about 1,700 tok/s all the way to 1M tokens. Only 13 of the 52 layers attend to the whole context, and past 16,384 tokens they use FMM-2, an approximate long-prompt attention whose cost grows slowly with the context; see [Accuracy](#accuracy).
+[Ridge fill](#ridge-fill-optional) is an optional shortcut, off by default: for text far from the end of the prompt it runs 40 of the 52 layers and predicts what the last 12 would have stored. It starts at 8,192 new tokens, so the 2K and 8K prompts run the same way with it on (the small difference is measurement noise).
+
+Accuracy with and without it, compared with the same weights reading every token exactly:
+
+| Test | Without | With ridge fill |
+|---|---:|---:|
+| Same next token, 65K | 98.8% | 98.3% |
+| Same next token, 131K | 97.3% | 96.6% |
+| Same next token, 512K | 97.9% | 96.9% |
+| Same token when copying from far back, 65K, 131K and 512K | 100% | 100% |
+| Mean KLD, 65K / 131K / 512K (0 is identical) | 0.012 / 0.026 / 0.003 | 0.014 / 0.051 / 0.004 |
+| 30 facts found, 12K to 512K | 30/30 | 30/30 |
+| 30 facts found, 975K | 29/30 | 30/30 |
+| 30 facts found, 1,002K | 30/30 | 30/30 |
+| Exact numbers and IDs read back from text | 120/120 | 120/120 |
+| Questions about charts and photos answered correctly | 72/96 | 72/96 |
+
+The method is under [Recall](#recall) and [Accuracy](#accuracy).
+
+Only 13 of the 52 layers attend to the whole context, and past 16,384 tokens they read most of it through 64-token page averages. That keeps a 1M prompt at 73% of the highest speed; see [Accuracy](#accuracy).
+
+Against 5.0 on the same card at the same clocks (documents with 30 facts, see [Recall](#recall)):
+
+| Prompt | 5.0 tok/s | 5.1 tok/s |
+|---|---:|---:|
+| 153K | 1,612 | 1,265 |
+| 276K | 1,602 | 1,246 |
+| 497K | 1,603 | 1,230 |
+| 975K | 1,567 | 1,192 |
+
+5.0 was faster on long prompts because it skipped text it should have read.
 
 ### Decoding by context length
 
@@ -34,27 +66,27 @@ Single request, tokens per second, same prompts as above:
 
 | Prompt | tok/s |
 |---|---:|
-| 2K | 163.9 |
-| 8K | 124.1 |
-| 15K | 98.7 |
-| 30K | 94.1 |
-| 60K | 84.3 |
-| 121K | 78.3 |
-| 261K | 72.7 |
-| 512K | 76.1 |
-| 1M | 61.7 |
+| 2K | 137.1 |
+| 8K | 115.5 |
+| 15K | 99.9 |
+| 30K | 81.8 |
+| 60K | 83.7 |
+| 121K | 72.1 |
+| 261K | 70.7 |
+| 512K | 69.9 |
+| 1M | 60.6 |
 
-Decode speed depends mostly on how many drafted tokens are accepted, so single answers vary by about ±10%. Near 1M tokens, decoding is about 5% slower with `--vision` loaded than without (36.1 vs 33.9 ms per round on a fixed prompt); at 250K there is no difference.
+Decode speed depends mostly on how many drafted tokens are accepted, so the same length can differ by up to about 20% between runs.
 
 ### Follow-up turns
 
-A follow-up adds about 4,100 tokens to a conversation that is already cached:
+A follow-up adds about 4,000 tokens to a conversation that is already cached:
 
 | Conversation | New tokens | Time to first token | Prompt tok/s | Decode tok/s |
 |---|---:|---:|---:|---:|
-| 8K | 4,144 | 2.65 s | 1,566 | 92.2 |
-| 30K | 4,134 | 2.87 s | 1,441 | 107.3 |
-| 121K | 4,099 | 3.45 s | 1,188 | 76.3 |
+| 8K | 3,900 | 2.68 s | 1,457 | 90.8 |
+| 30K | 3,890 | 3.26 s | 1,192 | 92.2 |
+| 121K | 3,921 | 4.20 s | 934 | 78.2 |
 
 ### Decoding by task
 
@@ -62,10 +94,10 @@ Short prompts, median of 4 runs:
 
 | Task | tok/s |
 |---|---:|
-| Edit a 98-line file (returns the whole file) | 463.0 |
-| Write code | 182.2 |
-| Math derivation (thinking on) | 152.1 |
-| Write a story | 73.2 |
+| Edit a 98-line file (returns the whole file) | 430.9 |
+| Write code | 164.1 |
+| Math derivation (thinking on) | 132.2 |
+| Write a story | 69.2 |
 
 The file edit is fast because DFlash2 drafts the unchanged lines from the prompt.
 
@@ -75,20 +107,20 @@ One-line story requests, 256 output tokens each, mean of 3 runs:
 
 | Sessions | Total tok/s | Per session tok/s |
 |---:|---:|---:|
-| 1 | 68 | 72 |
-| 2 | 114 | 62 |
-| 4 | 199 | 57 |
+| 1 | 65 | 68 |
+| 2 | 107 | 58 |
+| 4 | 188 | 53 |
 
 Four sessions of very different length, sent at once, share one KV pool:
 
 | Session | Prompt tokens | Time to first token | Fact found |
 |---|---:|---:|---|
-| 560K | 543,526 | 9.2 min | yes |
-| 220K | 213,744 | 3.7 min | yes |
-| 110K | 107,290 | 1.6 min | yes |
-| 55K | 53,487 | 31.8 s | yes |
+| 560K | 543,531 | 12.3 min | yes |
+| 220K | 213,746 | 4.9 min | yes |
+| 110K | 107,291 | 2.0 min | yes |
+| 55K | 53,554 | 37.3 s | yes |
 
-The card reads the four prompts together at about 1,670 tok/s. A short request that arrives while a 500K-token prompt is being read decodes at 294–297 tok/s; it only waits for the prompt chunk that is running when it arrives.
+The card reads the four prompts together at about 1,250 tok/s (1,510 with ridge fill). A short request that arrives while a 500K-token prompt is being read decodes at 280–281 tok/s; it only waits for the prompt chunk that is running when it arrives.
 
 ### Images
 
@@ -96,10 +128,10 @@ One image and a question, time to first token. Images are scaled to at most 4,09
 
 | Image | Prompt tokens | First time | Again |
 |---|---:|---:|---:|
-| 640 × 400 | 384 | 0.45 s | 0.13 s |
-| 1280 × 800 | 1,335 | 0.95 s | 0.14 s |
-| 1920 × 1200 | 3,043 | 1.89 s | 0.15 s |
-| 3840 × 2160 | 4,157 | 2.48 s | 0.15 s |
+| 640 × 400 | 385 | 0.51 s | 0.15 s |
+| 1280 × 800 | 1,335 | 1.03 s | 0.16 s |
+| 1920 × 1200 | 3,041 | 2.02 s | 0.17 s |
+| 3840 × 2160 | 4,155 | 2.65 s | 0.17 s |
 
 All eight answers named both shapes, their colours and the text correctly.
 
@@ -109,27 +141,55 @@ The Qwen3.8-27B figures are from the [v4.0 tables](docs/history/README-v4.0.md#b
 
 | Prompt | Qwen3.8-27B prompt tok/s | Muse-Glimmer prompt tok/s | Qwen3.8-27B decode tok/s | Muse-Glimmer decode tok/s |
 |---|---:|---:|---:|---:|
-| 6K (Muse-Glimmer 8K) | 1,364 | 1,725 | 110.5 | 124.1 |
-| 24K (Muse-Glimmer 30K) | 1,243 | 1,703 | 95.5 | 94.1 |
-| 90K (Muse-Glimmer 121K) | 901 | 1,703 | 78.4 | 78.3 |
-| 250K (Muse-Glimmer 261K) | 551 | 1,692 | 59.6 | 72.7 |
-| 512K | — | 1,689 | — | 76.1 |
-| 1M | — | 1,659 | — | 61.7 |
+| 6K (Muse-Glimmer 8K) | 1,364 | 1,616 | 110.5 | 115.5 |
+| 24K (Muse-Glimmer 30K) | 1,243 | 1,532 | 95.5 | 81.8 |
+| 90K (Muse-Glimmer 121K) | 901 | 1,307 | 78.4 | 72.1 |
+| 250K (Muse-Glimmer 261K) | 551 | 1,252 | 59.6 | 70.7 |
+| 512K | — | 1,231 | — | 69.9 |
+| 1M | — | 1,192 | — | 60.6 |
 
-Muse-Glimmer reads long prompts much faster; decode speeds are close at matching lengths. Concurrent totals are not compared: the two runs used different prompts, and decode speed depends on the text.
+Muse-Glimmer reads long prompts much faster; decode speeds are in the same range. Concurrent totals are not compared: the two runs used different prompts, and decode speed depends on the text.
+
+### Recall
+
+One document with 30 look-alike facts spread over it (a name and an access code each); every fact is asked once. 5.0 and 5.1 ran on the same card at the same clocks.
+
+| Prompt | 5.0 | 5.1 |
+|---|---:|---:|
+| 12K, 44K and 89K | 30/30 | 30/30 |
+| 153K | 29/30 | 30/30 |
+| 276K | 27/30 | 30/30 |
+| 497K | 9/30 | 30/30 |
+| 512K | 11/30 | 30/30 |
+| 975K | 4/30 | 29/30 |
+| 1,002K | — | 30/30 |
+
+The one miss at 975K comes from the model: reading the same document exactly gives the same wrong answer, and takes 46 minutes instead of 14.
 
 ### Accuracy
 
-Long prompts use two approximations. They were measured against exact computation on a 1.84M-token mixed corpus (Wikipedia, arXiv, code, chat, Chinese text, CUDA documentation); KLD is the divergence of the next-token distribution from the exact one (lower is better).
+Reading long prompts is almost lossless. Reading a 975K prompt exactly takes 46 minutes; the server takes 14, and its next-token predictions stay very close to the exact ones. Compared with the same NVFP4 weights reading every token exactly:
 
-| Setting | Default | Measured at 512K |
-|---|---|---|
-| FMM-2 long-prompt attention | on past 16,384 tokens | KLD 0.09, 91% same next token; a 1M prompt takes 10 min (68 min fully exact) |
-| Decode page screening | 2,048 pages past 256K | KLD 0.014 (1,024 pages: 0.050) |
-| FP16-accumulate prefill GEMMs | on | KLD 0.002 |
-| Low-rank prefill MLP | off | KLD 0.52; would save about 22% of prompt time |
+| Prompt | Documents | Same next token | Same token when copying | Typical KLD (median) | Mean KLD | Perplexity change | Mean KLD, 5.0 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 65K | 6 | 98.8% | 100% | <0.0001 | 0.012 | +0.2% | 0.099 |
+| 131K | 3 | 97.3% | 100% | 0.0002 | 0.026 | +1.0% | 0.216 |
+| 512K | 1 | 97.9% | 100% | 0.0005 | 0.003 | -0.8% | 0.028 |
 
-Each can be changed without rebuilding; see the [Muse-Glimmer guide](docs/muse-glimmer.md#speed-and-accuracy-settings).
+KLD is the divergence of the next-token distribution from the exact one (0 is identical). "Copying" repeats a span from far back in the prompt. The 65K and 131K rows use 256 next tokens per document; the 512K row uses 96 from one document, so its perplexity change is within the measuring error. The [long-prompt page](docs/muse-long-prompts.md) has the method, and the [Muse-Glimmer guide](docs/muse-glimmer.md#speed-and-accuracy-settings) lists the settings, which can be changed without rebuilding.
+
+### Ridge fill (optional)
+
+Ridge fill is a shortcut that makes long prompts about 20% faster to read. It is off by default.
+
+- **What it does:** normally every prompt token passes through all 52 layers. For text far from the end of the prompt, the model needs from the last 12 layers only what they store for later (their keys and values). Ridge fill runs the first 40 layers and predicts what the last 12 would have stored, with one matrix multiplication per layer.
+- **What stays exact:** the last 2,304 prompt tokens and every generated token run all 52 layers. Prompts with fewer than 8,192 new tokens do not use it.
+- **Where the predictions come from:** a map file (82 MB), fitted once with ridge regression on what the model really stored for about 725,000 tokens of text and images. The model itself is not changed.
+- **What it costs:** a little accuracy.
+
+The speed and accuracy with and without it are compared [at the top](#prompt-processing-by-context-length). A follow-up of about 4,000 tokens after 121K starts just as fast (4.2 s without, 4.2 s with it), decode speed is the same, and it takes 86 MiB more VRAM. The 512K figures use 96 next tokens from one document. At 983K, measured only with ridge fill on, 99.2% of next tokens are the same as with exact reading (mean KLD 0.006, one document).
+
+The map file belongs to one model file. [Turn it on](#serve) with the ready map for WaveCut's uncensored model, or [make a map](docs/muse-ridge.md#making-a-map-file) for another one.
 
 ## Getting started
 
@@ -194,6 +254,16 @@ Muse-Glimmer 1.5 30B:
   --vision
 ```
 
+[Ridge fill](#ridge-fill-optional) is off by default. It needs a map file beside the model, with the same name and the ending `.ridge`. The [release](https://github.com/ddominet/volta-revival-dense/releases/tag/v5.1.0) has one, only for WaveCut's uncensored file, [Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all). Download it, then start the server with `NINFER_MUSE_RIDGE=1`:
+
+```bash
+curl -L -o models/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ridge \
+  https://github.com/ddominet/volta-revival-dense/releases/download/v5.1.0/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ridge
+export NINFER_MUSE_RIDGE=1
+```
+
+For any other model file, including the base one, [make your own map](docs/muse-ridge.md#making-a-map-file).
+
 Drop `--vision` for a text-only server. The [Muse-Glimmer guide](docs/muse-glimmer.md) explains the shared KV pool, the thinking budget, the speed and accuracy settings, and VRAM use.
 
 Qwen3.8-27B, with the four v4.0 prefill flags:
@@ -252,6 +322,14 @@ Add `--build` to build the image locally. Override settings with `NINFER_MODEL`,
 
 For Kubernetes, [deploy/kubernetes/ninfer.yaml](deploy/kubernetes/ninfer.yaml) defines a PVC, a single-GPU `Recreate` Deployment and a Service for Qwen3.8-27B; replace the model file and flags with the Muse-Glimmer set above to serve it instead.
 
+## What is new in 5.1
+
+- **Long-prompt reader:** past 16,384 tokens, every 64-token page now counts through its average, and the pages with the largest share of the attention are read token by token. 5.0 picked pages by their single best match and lost facts past about 150K tokens. The first six full-attention layers read everything exactly up to 131,072 tokens.
+- **Ridge fill (optional):** for all but the last 2,304 tokens of a long prompt, only layers 0–39 run; fitted linear maps predict what layers 40–51 would have cached. It works for prompts with images too.
+- **Exact totals:** the exact attention kernel added its weighted values in FP16, which V100 tensor cores round toward zero. The totals are now FP32, at about the same speed (exact reading of 65K, same three documents: KLD 0.026 → 0.012).
+- **Repeatable results:** long-prompt pages were filled in parallel in random order, so the same prompt could give different results. They are now filled in text order.
+- **Prefix cache:** the server also keeps a resume point where prompts start to differ and at the end of each reply, so agents and repeated documents re-read fewer tokens.
+
 ## What is new in 5.0
 
 - **Muse-Glimmer 1.5 30B:** a new target for the NInfer-all artifact. NVFP4 weights run on Volta FP16 tensor cores; the 13 full-attention layers keep a paged INT8 KV cache; decode attention ranks 64-token pages by an upper bound on their scores and reads only the best ones; FMM-2 handles long prompts; DFlash2 speculative decoding is batched across up to 8 sessions; the 50-layer vision tower runs on tensor cores.
@@ -268,17 +346,21 @@ For Kubernetes, [deploy/kubernetes/ninfer.yaml](deploy/kubernetes/ninfer.yaml) d
 
 - One Tesla V100 and one resident model per process (no multi-GPU or weight offload).
 - Muse-Glimmer: one request can use at most 1,048,576 tokens, the model's own position limit. With `--vision`, the 1M KV pool leaves just enough VRAM for the prefix cache and the largest image, so a larger pool only suits text-only servers.
-- Muse-Glimmer reads prompts past 16,384 tokens with FMM-2, an approximation (91% of next tokens match exact attention at 512K). Turning it off makes a 1M prompt take about 7 times longer.
-- A request that arrives while a long prompt is being read waits for the running chunk (up to about 5 s deep into a long prompt).
+- Muse-Glimmer reads prompts past 16,384 tokens with an almost lossless approximation; see [Accuracy](#accuracy). Turning it off makes a 975K prompt take 46 minutes instead of 14.
+- Follow-up turns in long conversations start later than in 5.0: about 4,000 new tokens after 121K took 4.2 s instead of 3.1 s.
+- A request that arrives while a long prompt is being read waits for the running chunk (up to about 7 s deep into a long prompt).
 - The Muse-Glimmer thinking budget is not enforced with `--max-concurrency 1`.
 - Under concurrency, the exact greedy text of a request can depend on what it is batched with.
-- All 5.0 measurements were taken with ECC off and raised SM and memory clocks; a stock card was not measured.
+- All 5.1 measurements were taken with ECC off, a lowered SM clock (1,290 MHz) and a raised memory clock (1,107 MHz); a stock card was not measured.
 
 ## Thanks
 
 - [Neroued/ninfer](https://github.com/Neroued/ninfer) — original NInfer engine, artifact container, serving stack and published model artifacts.
 - [geoffwatts/ninfer-v100](https://github.com/geoffwatts/ninfer-v100) — original Tesla V100 (`sm_70`) port, software NVFP4 on Volta tensor cores, quadpair-split-N kernels, load-time prepacking and INT8 paged KV cache.
-- [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all) — the NInfer-all artifact format and Muse-Glimmer model documentation; [WaveCut](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all) — the Muse-Glimmer 1.5 30B artifact.
+- [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all) — the NInfer-all artifact format and Muse-Glimmer model documentation; [WaveCut](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all) — the Muse-Glimmer 1.5 30B artifacts, base and uncensored.
+- [Meta](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) — Muse-Glimmer 1.5 30B, its NVFP4 weights and the DFlash2 drafter; [OpenUncensored](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored) — the ablation in the uncensored file.
+- [RidgeFill](https://arxiv.org/abs/2611.09709) — the idea behind ridge fill.
+- [andreasknopke/bwe-V100-engine](https://github.com/andreasknopke/bwe-V100-engine) — another Tesla V100 engine that runs Muse-Glimmer 1.5 30B, with its own RidgeFill and a comparison with this project. Thanks to its author, [u/Character-Result-281](https://www.reddit.com/user/Character-Result-281), for pointing me in the RidgeFill direction.
 - [ddominet/volta-revival-35B](https://github.com/ddominet/volta-revival-35B) — Volta chunked Gated DeltaNet kernels.
 - [NVIDIA](https://huggingface.co/nvidia/Qwen3.8-27B-NVFP4-QAD) and [WarlaxZ](https://huggingface.co/WarlaxZ/Qwen3.8-27B-NVFP4-QAD-NInfer-V100) — Qwen3.8-27B NVFP4 QAD quantization and V100 NInfer v3 artifact packaging.
 - [dnv2003/v100-skinny](https://github.com/dnv2003/v100-skinny) — inspiration for Volta QPN prepacking and fragment layouts.

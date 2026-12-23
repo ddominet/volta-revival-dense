@@ -32,7 +32,7 @@ norm, in every prefill, decode and batched path. The log says so at startup:
 `NINFER_MUSE_ABLATION=0` loads the file without the ablation, which serves the base model. Before 5.0.1 the
 server ignored the component and served the base model from this file without a warning.
 
-Measured on the V100 against the base file, same flags (1M context, 4 sessions, `--vision`):
+Measured with 5.0.1 on the V100 against the base file, same flags (1M context, 4 sessions, `--vision`):
 
 | | Base | Uncensored |
 |---|---:|---:|
@@ -116,16 +116,18 @@ While one request reads a long prompt, the others keep decoding:
   prefill.
 - A stream that starts during a long prefill gets its share before the next prompt chunk, so a short reply
   finishes right after the chunk that was running when it arrived.
-- A request that arrives during a chunk waits for that chunk to finish (up to about 5 s deep into a long
+- A request that arrives during a chunk waits for that chunk to finish (up to about 7 s deep into a long
   prompt).
 
 `GET /status` reports `running`, `prefilling`, `decoding` and `waiting`.
 
 ## Speed and accuracy settings
 
-Long prompts use two approximations. Both were measured against exact computation.
+Long prompts are read with approximations, all measured against exact computation. How the long-prompt
+reader works, and its loss at each length, is on [its own page](muse-long-prompts.md); ridge fill, which
+is optional and makes them faster to read, is on [another](muse-ridge.md).
 
-### Method
+### Method (decode page screening and the prefill MLP)
 
 | Item | Value |
 |---|---|
@@ -140,14 +142,15 @@ Reading the results:
 
 - 64 rows per cell make the figures indicative, not precise.
 - The copied span tests recall from far back in the context; natural tokens test ordinary continuation.
-- The prompt path is not bit-identical from run to run (KLD about 0.006 between two runs of the same build),
-  so differences below that are noise.
+- These figures are from 5.0, whose prompt path was not bit-identical from run to run (KLD about 0.006), so
+  differences below that are noise. 5.1 gives the same result every time.
 
 ### Settings
 
 | Setting | Default | Measured effect |
 |---|---|---|
-| FMM-2 long-prompt attention | on from position 16,384 | 512K: KLD 0.09, 91% same top-1 token. A 1M prompt takes 10 min (68 min fully exact) |
+| Long-prompt reader (FMM-2) | on from position 16,384 | 65K: KLD 0.012, 131K: 0.026. A 975K prompt takes 14 min (46 min fully exact) |
+| Ridge fill | off; `NINFER_MUSE_RIDGE=1` with a map file turns it on | 65K: KLD 0.014, 131K: 0.051, 512K and 983K: 0.006, together with the long-prompt reader. A 975K prompt takes 11 min |
 | Decode page screening | 1,024 pages up to 256K, 2,048 above | 512K: KLD 0.014 (2,048) vs 0.050 (1,024); 131K: 0.0004 |
 | FP16-accumulate prefill GEMMs | on | KLD 0.002 |
 | Low-rank prefill MLP (OSF) | off | KLD 0.52 at 512K, can produce NaN; saves about 22% prefill time |
@@ -156,16 +159,17 @@ Environment overrides (no rebuild):
 
 | Variable | Meaning |
 |---|---|
-| `NINFER_MUSE_FMM_MIN_POS` | position where FMM-2 starts (default 16384) |
-| `NINFER_MUSE_FMM_BUDGET` | FMM-2 page budget (default 1024; 0 turns FMM-2 off) |
+| `NINFER_MUSE_FMM_MIN_POS` | position where the long-prompt reader starts (default 16384) |
+| `NINFER_MUSE_FMM_BUDGET` | `0` turns the long-prompt reader off (default 1024) |
+| `NINFER_MUSE_FMM_EARLY_EXACT`, `NINFER_MUSE_FMM_TOP_PAGES`, ... | see [long prompts](muse-long-prompts.md) |
+| `NINFER_MUSE_RIDGE`, `NINFER_MUSE_RIDGE_SPLIT`, ... | see [ridge fill](muse-ridge.md) |
 | `NINFER_MUSE_DECODE_EXACT_PAGES` | decode page budget: `auto` (default), a number, or `0` for dense |
 | `NINFER_MUSE_OSF_RANK`, `NINFER_MUSE_OSF_DOWN_RANK` | turn the low-rank prefill MLP on (for example 1920 / 1536) |
 | `NINFER_MUSE_DECODE_SHARE` | decode share during long prefills, 0 to 90 (default 50) |
 | `NINFER_MUSE_PREFILL_CHUNK` | prefill chunk in tokens |
 | `NINFER_MUSE_VRAM_HEADROOM_MB` | VRAM kept free after the prefix cache (default 1536) |
 
-Prefill is limited by the tensor cores (about 95 TFLOP/s, 84% of the V100's peak), so the time FMM-2 saves
-cannot be won back exactly.
+Prefill is limited by the tensor cores, so the time the long-prompt reader saves cannot be won back exactly.
 
 ## VRAM
 
@@ -173,17 +177,17 @@ The server prints one `MUSE-MEM` line at startup. With the recommended flags (Mi
 
 | Part | MiB |
 |---|---:|
-| Model weights | 14,947 |
+| Model weights | 14,951 |
 | Vision tower | 1,656 |
 | DFlash2 drafter | 1,784 |
 | Full-attention KV pool (1,048,576 tokens, INT8) and page bounds | 7,592 |
 | Sliding-window state, FMM-2 index, drafter KV and activations | 1,035 |
 | Activations and GEMM workspace | 1,753 |
 | CUDA context, cuBLAS and other buffers | 355 |
-| Free after loading | 3,390 |
+| Free after loading | 3,386 |
 | **Total (Tesla V100 32 GB)** | **32,512** |
 
-Of the free 3,390 MiB, the prefix cache takes up to 1,536 as it fills, and reading the largest image needs
+Ridge fill, when it is on, takes 86 MiB of the free memory. Of the free 3,386 MiB, the prefix cache takes up to 1,536 as it fills, and reading the largest image needs
 about 900 more for a moment. The vision tower runs its MLP in chunks of 2,048 patches so that a large image
 needs about half as much memory as before; results are the same up to floating-point rounding.
 
@@ -197,4 +201,5 @@ and the sliding-window ring.
 accuracy harness:
 
 - `--longctx-eval FILE` records next-token log-probabilities at 131K, 512K and about 1M tokens.
+- `--ridge-eval MAPS` measures ridge fill and the long-prompt reader against exact reading.
 - `--kld-compare A B` compares two such records (KLD, top-1 agreement, NLL).

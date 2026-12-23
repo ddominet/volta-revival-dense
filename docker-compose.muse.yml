@@ -1,4 +1,4 @@
-# Muse-Glimmer 1.5 30B on one Tesla V100 (volta-revival-dense v5.0).
+# Muse-Glimmer 1.5 30B on one Tesla V100 (volta-revival-dense v5.1).
 #
 #   mkdir -p models
 #   hf download WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all \
@@ -7,6 +7,9 @@
 #
 # For the uncensored release, download Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer from
 # WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all and set NINFER_MODEL to that file name.
+#
+# Ridge fill (optional, faster long prompts, docs/muse-ridge.md): put the model's .ridge map file in the same folder and
+# set NINFER_MUSE_RIDGE=1.
 #
 # 1,048,576 tokens per request and in the KV pool shared by 4 sessions, image input.
 # Requires the NVIDIA Container Toolkit. Override any variable below in a .env file.
@@ -18,6 +21,8 @@ services:
     restart: unless-stopped
     ports:
       - "${NINFER_PORT:-8080}:8080"
+    environment:
+      NINFER_MUSE_RIDGE: "${NINFER_MUSE_RIDGE:-0}"
     volumes:
       - "${NINFER_MODELS:-./models}:/models:ro"
     deploy:

@@ -8,6 +8,9 @@ run the CLI or HTTP server.
 | Document | Purpose |
 |---|---|
 | [Muse-Glimmer on the V100](muse-glimmer.md) | Muse-Glimmer 1.5 30B: shared KV pool, thinking budget, concurrency, speed/accuracy settings and VRAM |
+| [Muse-Glimmer long prompts](muse-long-prompts.md) | how prompts past 16,384 tokens are read, settings and measured loss |
+| [Muse-Glimmer ridge fill](muse-ridge.md) | optional shortcut that makes long prompts faster to read |
+| [Notes for LLM agents](llm-notes.md) | how the page reader and ridge fill work, file formats, maps for other models, best settings, known mistakes |
 | [CLI](cli.md) | text, chat-history, image/video input, output streams, sampling, MTP, and common runtime options |
 | [HTTP serving](serving.md) | OpenAI Responses/Chat Completions, Anthropic Messages, state, streaming, token counting, authentication, and tool calls |
 | [Performance](performance.md) | RTX 5090 single-request and concurrent-decode results, MTP/DFlash measurements, and reproduction commands |
