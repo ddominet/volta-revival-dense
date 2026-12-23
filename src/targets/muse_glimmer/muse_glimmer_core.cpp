@@ -167,7 +167,25 @@ struct MuseGlimmerCore::PendingRequest {
 MuseGlimmerCore::MuseGlimmerCore(MuseGlimmerInstance& instance) : instance_(instance) {
     use_batch_worker_ = (instance_.runner != nullptr && instance_.runner->max_batch_slots() > 1);
     if (use_batch_worker_) {
-        worker_ = std::thread([this]() { worker_loop(); });
+        // The worker reports whether it could select its GPU, so a failure stops the startup.
+        std::promise<void> startup;
+        std::future<void> started = startup.get_future();
+        worker_ = std::thread([this, startup = std::move(startup)]() mutable {
+            try {
+                instance_.runner->bind_to_current_thread();
+                startup.set_value();
+            } catch (...) {
+                startup.set_exception(std::current_exception());
+                return;
+            }
+            worker_loop();
+        });
+        try {
+            started.get();
+        } catch (...) {
+            worker_.join();
+            throw;
+        }
     }
 }
 
@@ -867,6 +885,7 @@ GenerationResult MuseGlimmerCore::execute_request_single(
     (void)consumer_mode;
     std::lock_guard<std::mutex> lock(mu_);
     auto& runner   = *instance_.runner;
+    runner.bind_to_current_thread(); // the caller is an HTTP thread
     auto& frontend = *instance_.frontend;
 
     const auto t_req0 = Clock::now();
@@ -1100,6 +1119,7 @@ std::vector<float> MuseGlimmerCore::score_tokens(std::vector<TokenId> tokens,
                                                  std::uint32_t first_target) {
     std::lock_guard<std::mutex> lock(mu_);
     auto& runner        = *instance_.runner;
+    runner.bind_to_current_thread();
     const std::size_t n = tokens.size();
     std::vector<TokenId> input(tokens.begin(), tokens.end() - 1);
     auto all_logits = runner.forward_logits(input, 0, /*all_tokens=*/true);

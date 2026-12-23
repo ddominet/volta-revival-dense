@@ -3356,6 +3356,8 @@ MuseGlimmerRunner::~MuseGlimmerRunner() = default;
 const LoadReport& MuseGlimmerRunner::load_report() const noexcept { return impl_->report; }
 int MuseGlimmerRunner::kv_pool_tokens() const noexcept { return impl_->pool_tokens; }
 const RunnerOptions& MuseGlimmerRunner::options() const noexcept { return impl_->opts; }
+
+void MuseGlimmerRunner::bind_to_current_thread() const { impl_->device.bind_to_current_thread(); }
 const std::string& MuseGlimmerRunner::tokenizer_json() const noexcept { return impl_->tok_json; }
 const std::string& MuseGlimmerRunner::chat_template() const noexcept { return impl_->chat_tmpl; }
 

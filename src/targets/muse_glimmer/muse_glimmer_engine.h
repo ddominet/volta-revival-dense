@@ -208,6 +208,9 @@ public:
 
     const LoadReport& load_report() const noexcept;
     const RunnerOptions& options() const noexcept;
+    // CUDA's current device belongs to the calling thread and starts at 0: every thread that runs
+    // the model calls this first. Throws when the device cannot be made current.
+    void bind_to_current_thread() const;
 
     // Dynamically switch prefill GEMM mode (0..6), CUDA-core split %, and dual-stream overlap.
     void set_prefill_mode(int gemm_tile_mode, int cuda_core_pct = 0, bool dual_stream = true);
