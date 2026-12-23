@@ -236,6 +236,8 @@ void nvfp4_lm_head_softcap_topk32(const half* x_scaled, const float* inv_sx,
 // -1 = automatic context-dependent budget, the default).
 int decode_exact_page_budget() noexcept;
 void set_decode_exact_page_budget(int pages) noexcept;
+void set_exact_skip(float bits) noexcept;
+void exact_skip_stats(unsigned long long out[6]);
 void set_decode_screen_radius(float w) noexcept;
 
 // Workspace sizing helper (covers CUTLASS FP16 dequant + FlashDecoding split-K scratch).

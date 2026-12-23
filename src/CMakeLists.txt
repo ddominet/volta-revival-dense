@@ -53,6 +53,7 @@ add_library(ninfer_muse_glimmer STATIC
   ops/muse_glimmer/gqa16_attention.cu
   ops/muse_glimmer/nope_fmm_volta.cu
   ops/muse_glimmer/osf_mlp_volta.cu
+  ops/muse_glimmer/ridge_fill.cu
   ops/muse_glimmer/dflash2_volta.cu
   ops/muse_glimmer/muse_vision_volta.cu
   targets/muse_glimmer/muse_glimmer_engine.cpp

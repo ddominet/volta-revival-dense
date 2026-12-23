@@ -29,6 +29,23 @@ struct NopeFmmConfig {
     static constexpr int kMinActivatePos = 8192; // below 8192 past tokens, run 100% exact dense
 };
 
+// Accuracy settings of the long-prompt attention, changeable at run time (between prefill chunks).
+struct NopeFmmTuning {
+    int exact_pages   = 4;     // NINFER_MUSE_FMM_PAGES: 64-token pages read exactly per chosen cluster (1-8)
+    float page_cut    = -8.0f; // NINFER_MUSE_FMM_PAGE_CUT: log2 weight below which extra pages are skipped
+    float var_gain    = 1.0f;  // NINFER_MUSE_FMM_VAR: strength of the spread correction of averaged clusters
+    // NINFER_MUSE_FMM_TOP_PAGES: rank every page by its share of the attention and read this many exactly
+    // (max 1024; 0 = the older cluster method, which the settings above belong to).
+    int top_pages     = 1024;
+    // NINFER_MUSE_FMM_TOP_PAGES_LATE: the same for the full layers from 27 on, which need fewer.
+    int top_pages_late = 256;
+    // NINFER_MUSE_FMM_EARLY_EXACT: the full layers before 27 read everything exactly up to this position.
+    // They spread their attention widely, and up to here exact reading costs little more than the pages.
+    int early_exact    = 131072;
+    int local_tail    = 1024;  // NINFER_MUSE_FMM_LOCAL: most recent tokens that are always read exactly
+};
+NopeFmmTuning& nope_fmm_tuning();
+
 struct NopeFmmHeadState {
     half* cent_f16          = nullptr; // [512, 128] unit-RMS centroids for routing
     half* mu_f16            = nullptr; // [512, 128] exact cluster mean K
@@ -81,7 +98,7 @@ void nope_fmm2_prefill_attention(const half* q, const half* qkvg, const std::int
                                  const FullKvLayer& full_kv, const NopeFmmLayer& fmm_layer,
                                  int near_token_budget, int max_near_clusters, half* attn_out,
                                  float* inv_sx, void* workspace, std::size_t workspace_bytes,
-                                 cudaStream_t stream);
+                                 cudaStream_t stream, int top_pages = 0);
 
 // Fast O(1) FMM-2 Decode / Speculative-Verify Attention for T = 1..16 at long context (32K..1M!):
 //   Per-Q-head exact Sink(64) + 2-level Top-8 Clusters / Top-8 Exact 64-tok Pages (<=512 exact

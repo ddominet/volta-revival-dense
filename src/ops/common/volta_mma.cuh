@@ -81,6 +81,16 @@ __device__ __forceinline__ void volta_load_v(half2 (&dst)[4], const half2* __res
     for (int l = 0; l < 4; ++l) { dst[l] = base[volta_v_get_i(l) * stride + volta_v_get_j(l)]; }
 }
 
+// V tiles for one 16-byte load per thread instead of four 4-byte ones: in every 8x8 block, the upper half of row r
+// and the lower half of row r + 4 (r < 4) change places while storing. A V fragment is then exactly what
+// volta_load_k reads at the same address. `row` is the tile row, `c8` the 16-byte column.
+__device__ __forceinline__ void volta_store_v_swz(half2* __restrict__ base, int stride, int row, int c8,
+                                                  uint4 v) {
+    const int at = c8 * 4 + ((row >> 2) & 1) * 2;
+    *reinterpret_cast<uint2*>(base + (row & ~4) * stride + at) = make_uint2(v.x, v.y);
+    *reinterpret_cast<uint2*>(base + (row | 4) * stride + at)  = make_uint2(v.z, v.w);
+}
+
 // --- mma.sync.m8n8k4 wrappers ---------------------------------------------------------------
 
 // QK^T: D[32x8 float] += Q[32x8 half, as A] @ K[8x8 half, as B]^T. K real k-dim per call = 8.
@@ -132,6 +142,24 @@ __device__ __forceinline__ void volta_mma_pv(half2 (&pv)[4], const half2 (&p)[4]
                  "{%0, %1, %2, %3}, {%4, %5}, {%6, %7}, {%0, %1, %2, %3};"
                  : "+r"(PVxi[0]), "+r"(PVxi[1]), "+r"(PVxi[2]), "+r"(PVxi[3])
                  : "r"(Pxi[2]), "r"(Pxi[3]), "r"(Vxi[2]), "r"(Vxi[3]));
+}
+
+// PV with an FP32 accumulator (same rate). The FP16 form above loses contributions below 2^-11 of the running
+// sum, which matters once a row is summed over thousands of tiles. D has the QK layout: row `lane & ~2` in
+// registers 0,1,4,5 and row `lane | 2` in 2,3,6,7; volta_softmax_to_half2 turns it into the FP16 PV layout.
+__device__ __forceinline__ void volta_mma_pv_f32(float (&d)[8], const half2 (&p)[4],
+                                                 const half2 (&v)[4]) {
+    const int* Pxi = reinterpret_cast<const int*>(p);
+    const int* Vxi = reinterpret_cast<const int*>(v);
+#pragma unroll
+    for (int h = 0; h < 4; h += 2) {
+        asm volatile("mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 "
+                     "{%0, %1, %2, %3, %4, %5, %6, %7}, {%8, %9}, {%10, %11}, "
+                     "{%0, %1, %2, %3, %4, %5, %6, %7};"
+                     : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]),
+                       "+f"(d[6]), "+f"(d[7])
+                     : "r"(Pxi[h]), "r"(Pxi[h + 1]), "r"(Vxi[h]), "r"(Vxi[h + 1]));
+    }
 }
 
 // Convert the QK^T float D-tile (post-softmax, i.e. P) directly into the half2 layout the PV

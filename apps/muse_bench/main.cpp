@@ -1,6 +1,7 @@
 #include "targets/muse_glimmer/muse_glimmer_engine.h"
 #include "targets/muse_glimmer/muse_glimmer_frontend.h"
 #include "longctx_eval.h"
+#include "ridge_eval.h"
 
 #include <nlohmann/json.hpp>
 
@@ -208,6 +209,7 @@ int main(int argc, char** argv) {
     bool ppl_from_text = false;
     int needle_len     = 0;
     std::string longctx_corpus;
+    std::string ridge_capture, ridge_maps;
     std::string longctx_out = "longctx.bin";
     int longctx_n           = 64;
     std::vector<int> sweep_ks;
@@ -306,6 +308,10 @@ int main(int argc, char** argv) {
             needle_len = std::stoi(argv[++i]);
         } else if (a == "--longctx-eval" && i + 1 < argc) {
             longctx_corpus = argv[++i];
+        } else if (a == "--ridge-capture" && i + 1 < argc) {
+            ridge_capture = argv[++i]; // output prefix; needs --longctx-eval CORPUS
+        } else if (a == "--ridge-eval" && i + 1 < argc) {
+            ridge_maps = argv[++i];    // map file; needs --longctx-eval CORPUS
         } else if (a == "--longctx-out" && i + 1 < argc) {
             longctx_out = argv[++i];
         } else if (a == "--longctx-n" && i + 1 < argc) {
@@ -338,6 +344,9 @@ int main(int argc, char** argv) {
                                                        ? std::getenv("NINFER_MUSE_DECODE_EXACT_PAGES")
                                                        : "default")
                       << std::endl;
+            if (!ridge_capture.empty()) { return ridge::capture(runner, corpus, ridge_capture); }
+            if (std::getenv("FMM_CFG") != nullptr) { return ridge::fmm_eval(runner, corpus, ridge_maps); }
+            if (!ridge_maps.empty()) { return ridge::eval(runner, corpus, ridge_maps); }
             // LONGCTX_BUDGETS="1024,2048:0.5,0" -> (pages[:radius_weight]) per replay; dense last.
             std::vector<std::pair<int, float>> budgets = {{1024, 1.0f}, {0, 1.0f}};
             if (const char* eb = std::getenv("LONGCTX_BUDGETS")) {

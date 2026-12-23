@@ -1573,7 +1573,8 @@ __global__ void dequant_full_kv_i8_to_planar_f16_kernel(
     int full_kv_mode, const std::int32_t* __restrict__ f_block_table,
     const std::int8_t* __restrict__ k_i8, const std::int8_t* __restrict__ v_i8,
     const half* __restrict__ k_scale, const half* __restrict__ v_scale, int kv_begin, int kv_len,
-    half* __restrict__ k_planar, half* __restrict__ v_planar) {
+    half* __restrict__ k_planar, half* __restrict__ v_planar, const half* __restrict__ k_f16,
+    const half* __restrict__ v_f16) {
     // Grid: (kv_len, 2 kv_heads), Block: 32 threads (each thread converts 4 elems -> 4 fp16 for K & V)
     const int rel_t   = static_cast<int>(blockIdx.x);
     const int kv_head = static_cast<int>(blockIdx.y);
@@ -1584,6 +1585,11 @@ __global__ void dequant_full_kv_i8_to_planar_f16_kernel(
     const int phys_pos       = resolve_kv_phys_pos(pos, f_block_table);
     const std::int64_t h_idx = static_cast<std::int64_t>(phys_pos) * kKvHeads + kv_head;
     const std::int64_t dst_r = (static_cast<std::int64_t>(kv_head) * kv_len + rel_t) * kHeadDim;
+    if (full_kv_mode == 0) { // FP16 KV: only the layout changes
+        reinterpret_cast<uint2*>(k_planar + dst_r)[lane] = __ldg(reinterpret_cast<const uint2*>(k_f16 + h_idx * kHeadDim) + lane);
+        reinterpret_cast<uint2*>(v_planar + dst_r)[lane] = __ldg(reinterpret_cast<const uint2*>(v_f16 + h_idx * kHeadDim) + lane);
+        return;
+    }
 
     {
         const float sc         = __half2float(__ldg(k_scale + h_idx));
@@ -1975,6 +1981,12 @@ __device__ __forceinline__ void prefetch_kv32_f16_cta256(
     reg1 = load_row(r0 + 16);
 }
 
+__device__ __forceinline__ void store_v32_cta256(half2 (*smem)[kSmemStride16H2], uint4 reg0, uint4 reg1) {
+    const int tid = static_cast<int>(threadIdx.x);
+    volta_store_v_swz(&smem[0][0], kSmemStride16H2, tid >> 4, tid & 15, reg0);
+    volta_store_v_swz(&smem[0][0], kSmemStride16H2, (tid >> 4) + 16, tid & 15, reg1);
+}
+
 __device__ __forceinline__ void store_kv32_cta256(half2 (*smem)[kSmemStride16H2], uint4 reg0,
                                                   uint4 reg1) {
     const int tid = static_cast<int>(threadIdx.x);
@@ -2178,7 +2190,7 @@ gqa16_prefill_hmma_v3_8w_kernel(
         volta_softmax_to_half2(pf3, d3);
 
         // Store prefetched V[it] into v_smem (k_smem is now unused -> single barrier!)
-        store_kv32_cta256(v_smem, vr0, vr1);
+        store_v32_cta256(v_smem, vr0, vr1);
         __syncthreads();
 
         // 4. Prefetch K[it+1] LDG.128 BEFORE PV HMMA -> overlaps global latency with Tensor Core PV!
@@ -2193,10 +2205,10 @@ gqa16_prefill_hmma_v3_8w_kernel(
 #pragma unroll
         for (int dt = 0; dt < 16; ++dt) {
             half2 vf[4];
-            volta_load_v(vf, &v_smem[0][dt * 4], kSmemStride16H2);  volta_mma_pv(o_reg[dt], pf0, vf);
-            volta_load_v(vf, &v_smem[8][dt * 4], kSmemStride16H2);  volta_mma_pv(o_reg[dt], pf1, vf);
-            volta_load_v(vf, &v_smem[16][dt * 4], kSmemStride16H2); volta_mma_pv(o_reg[dt], pf2, vf);
-            volta_load_v(vf, &v_smem[24][dt * 4], kSmemStride16H2); volta_mma_pv(o_reg[dt], pf3, vf);
+            volta_load_k_u4(vf, &v_smem[0][dt * 4], kSmemStride16H2);  volta_mma_pv(o_reg[dt], pf0, vf);
+            volta_load_k_u4(vf, &v_smem[8][dt * 4], kSmemStride16H2);  volta_mma_pv(o_reg[dt], pf1, vf);
+            volta_load_k_u4(vf, &v_smem[16][dt * 4], kSmemStride16H2); volta_mma_pv(o_reg[dt], pf2, vf);
+            volta_load_k_u4(vf, &v_smem[24][dt * 4], kSmemStride16H2); volta_mma_pv(o_reg[dt], pf3, vf);
         }
         if (it + 1 < num_tiles) {
             store_kv32_cta256(k_smem, kr0, kr1);
@@ -2223,6 +2235,352 @@ gqa16_prefill_hmma_v3_8w_kernel(
                 const float2 g = __half22float2(gh[l]);
                 oh[l]          = __floats2half2_rn((o.x * inv_l) * fast_sigmoid(g.x),
                                                    (o.y * inv_l) * fast_sigmoid(g.y));
+            }
+            out_u4[dt] = ov;
+        }
+    }
+}
+
+__device__ __forceinline__ void dequant4_i8_prmt(std::uint32_t w4, half sc, half2& h0, half2& h1);
+
+// 32 INT8 KV rows straight from the paged cache: one 16-byte load per thread (row tid / 8), converted while
+// storing to shared memory. Same values as the planar FP16 copy, half the traffic and no copy to make.
+__device__ __forceinline__ void prefetch_kv32_i8_cta256(uint4& raw, half& sc, int tile_base,
+                                                        int tile_valid, int kv_head,
+                                                        const std::int32_t* __restrict__ f_bt,
+                                                        const std::int8_t* __restrict__ x_i8,
+                                                        const half* __restrict__ x_scale) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int r   = tid >> 3;
+    raw           = make_uint4(0u, 0u, 0u, 0u);
+    sc            = __float2half(0.0f);
+    if (r < tile_valid) {
+        const std::int64_t h_idx =
+            static_cast<std::int64_t>(resolve_kv_phys_pos(tile_base + r, f_bt)) * kKvHeads + kv_head;
+        raw = __ldg(reinterpret_cast<const uint4*>(x_i8 + h_idx * kHeadDim) + (tid & 7));
+        sc  = __ldg(x_scale + h_idx);
+    }
+}
+template <bool kSwz = false>
+__device__ __forceinline__ void store_kv32_i8_cta256(half2 (*smem)[kSmemStride16H2], const uint4& raw,
+                                                     half sc) {
+    const int tid = static_cast<int>(threadIdx.x);
+    half2* dst    = &smem[tid >> 3][(tid & 7) * 8];
+    uint4 lo, hi;
+    auto* l = reinterpret_cast<half2*>(&lo);
+    auto* h = reinterpret_cast<half2*>(&hi);
+    dequant4_i8_prmt(raw.x, sc, l[0], l[1]);
+    dequant4_i8_prmt(raw.y, sc, l[2], l[3]);
+    dequant4_i8_prmt(raw.z, sc, h[0], h[1]);
+    dequant4_i8_prmt(raw.w, sc, h[2], h[3]);
+    if (kSwz) {
+        volta_store_v_swz(&smem[0][0], kSmemStride16H2, tid >> 3, (tid & 7) * 2, lo);
+        volta_store_v_swz(&smem[0][0], kSmemStride16H2, tid >> 3, (tid & 7) * 2 + 1, hi);
+    } else {
+        *reinterpret_cast<uint4*>(dst)     = lo;
+        *reinterpret_cast<uint4*>(dst + 4) = hi;
+    }
+}
+
+// 3C. Exact full-attention prefill that reads values only where they count: every key is scored, tiles whose
+//     best key weighs less than 2^-skip_l2 of the best match so far skip the value load, softmax and PV product.
+template <bool kI8>
+__global__ void __launch_bounds__(256, 1)
+gqa16_prefill_hmma_skip_kernel(
+    const half* __restrict__ q, const half* __restrict__ qkvg,
+    const std::int32_t* __restrict__ positions, int num_tokens, int sliding_window,
+    float attn_scale, const half* __restrict__ s_k_ring, const half* __restrict__ s_v_ring,
+    int s_mask, const half* __restrict__ k_planar, const half* __restrict__ v_planar,
+    int planar_base, int planar_stride, half* __restrict__ attn_out, float* __restrict__ inv_sx,
+    float skip_l2, unsigned long long* __restrict__ stats, const std::int32_t* __restrict__ f_bt,
+    const std::int8_t* __restrict__ f_k8, const std::int8_t* __restrict__ f_v8,
+    const half* __restrict__ f_ks, const half* __restrict__ f_vs) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    auto (*q_smem)[kSmemStride16H2] = reinterpret_cast<half2 (*)[kSmemStride16H2]>(smem_raw);
+    auto (*k_smem)[kSmemStride16H2] = q_smem + 256;
+    auto (*v_smem)[kSmemStride16H2] = k_smem + 32;
+
+    const int q_block = static_cast<int>(blockIdx.x);
+    const int kv_head = static_cast<int>(blockIdx.y);
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp    = tid >> 5; // 0..7
+    const int lane    = tid & 31;
+
+    const int cta_tok0   = q_block * 16;
+    const int cta_tok1   = min(cta_tok0 + 15, num_tokens - 1);
+    const int cta_pos_lo = positions[cta_tok0];
+    const int cta_pos_hi = positions[cta_tok1];
+    const int kv_begin   = (sliding_window > 0) ? max(0, cta_pos_lo - sliding_window + 1) : 0;
+    const int kv_end     = cta_pos_hi + 1;
+
+    const int tok_local = lane >> 4;
+    const int qh_local  = lane & 15;
+    const int tok       = cta_tok0 + warp * 2 + tok_local;
+    const int q_head    = kv_head * kGqaGroup + qh_local;
+
+    const int my_pos = (tok < num_tokens) ? positions[tok] : -1;
+    const int my_min_kv =
+        (tok < num_tokens) ? ((sliding_window > 0) ? max(0, my_pos - sliding_window + 1) : 0) : 1;
+    const int my_max_kv = (tok < num_tokens) ? my_pos : -1;
+
+    // Cooperative coalesced LDG.128 load of q_smem[256][68] (256 rows x 16 uint4s / 256 threads = 16 uint4s/thread)
+    {
+        const int c8   = tid & 15;
+        const int r0   = tid >> 4; // 0..15
+        const uint4 zv = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+        for (int p = 0; p < 16; ++p) {
+            const int r    = r0 + p * 16;
+            const int r_t  = cta_tok0 + (r >> 4);
+            const int r_qh = kv_head * kGqaGroup + (r & 15);
+            uint4 v        = zv;
+            if (r_t < num_tokens) {
+                const auto* src = reinterpret_cast<const uint4*>(
+                    q + (static_cast<std::int64_t>(r_t) * kQHeads + r_qh) * kHeadDim);
+                v = __ldg(src + c8);
+            }
+            *reinterpret_cast<uint4*>(&q_smem[r][c8 * 4]) = v;
+        }
+    }
+
+    const int num_tiles = (kv_end - kv_begin + 31) >> 5;
+    if (kI8 && num_tiles > 0) {
+        uint4 raw;
+        half sc;
+        prefetch_kv32_i8_cta256(raw, sc, kv_begin, min(32, kv_end - kv_begin), kv_head, f_bt, f_k8, f_ks);
+        store_kv32_i8_cta256(k_smem, raw, sc);
+    } else if (num_tiles > 0) {
+        uint4 k0, k1;
+        prefetch_kv32_f16_cta256(k0, k1, kv_begin, min(32, kv_end - kv_begin), kv_head, s_k_ring,
+                                 s_mask, k_planar, planar_base, planar_stride);
+        store_kv32_cta256(k_smem, k0, k1);
+    }
+    __syncthreads();
+
+    float o_f32[16][8]; // FP32 running output, QK layout (rows lane & ~2 and lane | 2)
+#pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+#pragma unroll
+        for (int l = 0; l < 8; ++l) { o_f32[dt][l] = 0.0f; }
+    }
+    float my_m = -1.0e30f;
+    float my_l = 0.0f;
+
+    const int col_base   = lane & 2;
+    const int cols[4]    = {col_base + 0, col_base + 1, col_base + 4, col_base + 5};
+    const int idx_lo[4]  = {0, 1, 4, 5};
+    const int idx_hi[4]  = {2, 3, 6, 7};
+    const bool is_hi     = (lane & 2) != 0;
+    const float scale_l2 = attn_scale * 1.4426950408889634f;
+    const half2* my_q    = &q_smem[warp * 32][0];
+
+    // Order: the first tile (the sink), then from the newest tile back to the oldest, so the running maximum is
+    // high before the bulk of the keys is scored.
+    auto tile_at = [&](int i) { return kv_begin + ((i == 0) ? 0 : num_tiles - i) * 32; };
+    unsigned n_alive = 0, n_cta = 0, n16 = 0, n12 = 0, n8 = 0;
+
+    for (int it = 0; it < num_tiles; ++it) {
+        const int tile_base  = tile_at(it);
+        const int tile_valid = min(32, kv_end - tile_base);
+
+        // 1. Issue K[it+1] before the QK HMMA, which hides its latency.
+        uint4 kr0, kr1;
+        half ksc;
+        if (kI8 && it + 1 < num_tiles) {
+            const int next_base = tile_at(it + 1);
+            prefetch_kv32_i8_cta256(kr0, ksc, next_base, min(32, kv_end - next_base), kv_head, f_bt, f_k8, f_ks);
+        } else if (it + 1 < num_tiles) {
+            const int next_base = tile_at(it + 1);
+            prefetch_kv32_f16_cta256(kr0, kr1, next_base, min(32, kv_end - next_base), kv_head,
+                                     s_k_ring, s_mask, k_planar, planar_base, planar_stride);
+        }
+
+        uint4 v_raw;
+        half v_sc;
+        if (kI8) { prefetch_kv32_i8_cta256(v_raw, v_sc, tile_base, tile_valid, kv_head, f_bt, f_v8, f_vs); }
+
+        // 2. QK HMMA from q_smem and k_smem (8 HMMA ops per dt!)
+        float d0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        float d1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        float d2[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        float d3[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            half2 qf[4], kf[4];
+            volta_load_qp_u4(qf, my_q + dt * 4, kSmemStride16H2);
+            volta_load_k_u4(kf, &k_smem[0][dt * 4], kSmemStride16H2);  volta_mma_qk(d0, qf, kf);
+            volta_load_k_u4(kf, &k_smem[8][dt * 4], kSmemStride16H2);  volta_mma_qk(d1, qf, kf);
+            volta_load_k_u4(kf, &k_smem[16][dt * 4], kSmemStride16H2); volta_mma_qk(d2, qf, kf);
+            volta_load_k_u4(kf, &k_smem[24][dt * 4], kSmemStride16H2); volta_mma_qk(d3, qf, kf);
+        }
+
+        // 3. 32-key online softmax + store prefetched V[it] into v_smem!
+        const bool all_unmasked =
+            (tile_valid == 32) && (tile_base >= my_min_kv) && (tile_base + 31 <= my_max_kv);
+        float m_lo = -1.0e30f, m_hi = -1.0e30f;
+        if (all_unmasked) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int il = idx_lo[c], ih = idx_hi[c];
+                d0[il] *= scale_l2; d0[ih] *= scale_l2;
+                d1[il] *= scale_l2; d1[ih] *= scale_l2;
+                d2[il] *= scale_l2; d2[ih] *= scale_l2;
+                d3[il] *= scale_l2; d3[ih] *= scale_l2;
+                m_lo = fmaxf(m_lo, fmaxf(fmaxf(d0[il], d1[il]), fmaxf(d2[il], d3[il])));
+                m_hi = fmaxf(m_hi, fmaxf(fmaxf(d0[ih], d1[ih]), fmaxf(d2[ih], d3[ih])));
+            }
+        } else {
+            const int v0 = min(8, tile_valid);
+            const int v1 = min(8, max(0, tile_valid - 8));
+            const int v2 = min(8, max(0, tile_valid - 16));
+            const int v3 = min(8, max(0, tile_valid - 24));
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const int il = idx_lo[c], ih = idx_hi[c];
+                const int p0 = tile_base + cols[c];
+                const bool ok0 = (cols[c] < v0) && (p0 >= my_min_kv) && (p0 <= my_max_kv);
+                d0[il] = ok0 ? (d0[il] * scale_l2) : -1.0e30f;
+                d0[ih] = ok0 ? (d0[ih] * scale_l2) : -1.0e30f;
+                const int p1 = tile_base + 8 + cols[c];
+                const bool ok1 = (cols[c] < v1) && (p1 >= my_min_kv) && (p1 <= my_max_kv);
+                d1[il] = ok1 ? (d1[il] * scale_l2) : -1.0e30f;
+                d1[ih] = ok1 ? (d1[ih] * scale_l2) : -1.0e30f;
+                const int p2 = tile_base + 16 + cols[c];
+                const bool ok2 = (cols[c] < v2) && (p2 >= my_min_kv) && (p2 <= my_max_kv);
+                d2[il] = ok2 ? (d2[il] * scale_l2) : -1.0e30f;
+                d2[ih] = ok2 ? (d2[ih] * scale_l2) : -1.0e30f;
+                const int p3 = tile_base + 24 + cols[c];
+                const bool ok3 = (cols[c] < v3) && (p3 >= my_min_kv) && (p3 <= my_max_kv);
+                d3[il] = ok3 ? (d3[il] * scale_l2) : -1.0e30f;
+                d3[ih] = ok3 ? (d3[ih] * scale_l2) : -1.0e30f;
+                m_lo = fmaxf(m_lo, fmaxf(fmaxf(d0[il], d1[il]), fmaxf(d2[il], d3[il])));
+                m_hi = fmaxf(m_hi, fmaxf(fmaxf(d0[ih], d1[ih]), fmaxf(d2[ih], d3[ih])));
+            }
+        }
+        m_lo                 = fmaxf(m_lo, __shfl_xor_sync(0xffffffffu, m_lo, 2));
+        m_hi                 = fmaxf(m_hi, __shfl_xor_sync(0xffffffffu, m_hi, 2));
+        const float old_m_lo = __shfl_sync(0xffffffffu, my_m, lane & ~2);
+        const float old_m_hi = __shfl_sync(0xffffffffu, my_m, (lane & ~2) | 2);
+        // Every key is scored; the values are only read when some key of this tile can weigh more than
+        // 2^-skip_l2 of the best match so far (2^-25 is zero in the FP16 weights anyway).
+        const bool alive =
+            __ballot_sync(0xffffffffu, (m_lo > old_m_lo - skip_l2) || (m_hi > old_m_hi - skip_l2)) != 0u;
+        const bool any = __syncthreads_or(alive ? 1 : 0) != 0;
+        if (stats != nullptr) {
+            const float gap = fmaxf(m_lo - old_m_lo, m_hi - old_m_hi);
+            n16 += __ballot_sync(0xffffffffu, gap > -16.0f) != 0u;
+            n12 += __ballot_sync(0xffffffffu, gap > -12.0f) != 0u;
+            n8 += __ballot_sync(0xffffffffu, gap > -8.0f) != 0u;
+            n_alive += alive ? 1u : 0u;
+            n_cta += any ? 1u : 0u;
+        }
+        if (it + 1 < num_tiles) {
+            if (kI8) { store_kv32_i8_cta256(k_smem, kr0, ksc); } else { store_kv32_cta256(k_smem, kr0, kr1); }
+        }
+        if (kI8 && any) {
+            store_kv32_i8_cta256<true>(v_smem, v_raw, v_sc);
+        } else if (any) {
+            uint4 vr0, vr1;
+            prefetch_kv32_f16_cta256(vr0, vr1, tile_base, tile_valid, kv_head, s_v_ring, s_mask,
+                                     v_planar, planar_base, planar_stride);
+            store_v32_cta256(v_smem, vr0, vr1);
+        }
+        __syncthreads();
+        if (!alive) { continue; }
+
+        const float new_m_lo = fmaxf(old_m_lo, m_lo);
+        const float new_m_hi = fmaxf(old_m_hi, m_hi);
+
+        float sum_lo = 0.0f, sum_hi = 0.0f;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int il = idx_lo[c], ih = idx_hi[c];
+            d0[il] = (d0[il] > -1.0e29f) ? fast_ex2(d0[il] - new_m_lo) : 0.0f;
+            d0[ih] = (d0[ih] > -1.0e29f) ? fast_ex2(d0[ih] - new_m_hi) : 0.0f;
+            d1[il] = (d1[il] > -1.0e29f) ? fast_ex2(d1[il] - new_m_lo) : 0.0f;
+            d1[ih] = (d1[ih] > -1.0e29f) ? fast_ex2(d1[ih] - new_m_hi) : 0.0f;
+            d2[il] = (d2[il] > -1.0e29f) ? fast_ex2(d2[il] - new_m_lo) : 0.0f;
+            d2[ih] = (d2[ih] > -1.0e29f) ? fast_ex2(d2[ih] - new_m_hi) : 0.0f;
+            d3[il] = (d3[il] > -1.0e29f) ? fast_ex2(d3[il] - new_m_lo) : 0.0f;
+            d3[ih] = (d3[ih] > -1.0e29f) ? fast_ex2(d3[ih] - new_m_hi) : 0.0f;
+            sum_lo += d0[il] + d1[il] + d2[il] + d3[il];
+            sum_hi += d0[ih] + d1[ih] + d2[ih] + d3[ih];
+        }
+        sum_lo += __shfl_xor_sync(0xffffffffu, sum_lo, 2);
+        sum_hi += __shfl_xor_sync(0xffffffffu, sum_hi, 2);
+
+        const float new_m = is_hi ? new_m_hi : new_m_lo;
+        const float rsum  = is_hi ? sum_hi : sum_lo;
+        const float alpha = (my_m > -1.0e29f && new_m > -1.0e29f) ? fast_ex2(my_m - new_m) : 0.0f;
+        const float a_lo  = __shfl_sync(0xffffffffu, alpha, lane & ~2);
+        const float a_hi  = __shfl_sync(0xffffffffu, alpha, (lane & ~2) | 2);
+        my_l = my_l * alpha + rsum;
+        my_m = new_m;
+
+        half2 pf0[4], pf1[4], pf2[4], pf3[4];
+        volta_softmax_to_half2(pf0, d0);
+        volta_softmax_to_half2(pf1, d1);
+        volta_softmax_to_half2(pf2, d2);
+        volta_softmax_to_half2(pf3, d3);
+
+        // 5. PV HMMA per tile from zero, then one rounded FP32 fused multiply-add into the running output: the
+        //    tensor cores truncate towards zero, which would drift one way over thousands of tiles.
+#pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            half2 vf[4];
+            float t[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            volta_load_k_u4(vf, &v_smem[0][dt * 4], kSmemStride16H2);  volta_mma_pv_f32(t, pf0, vf);
+            volta_load_k_u4(vf, &v_smem[8][dt * 4], kSmemStride16H2);  volta_mma_pv_f32(t, pf1, vf);
+            volta_load_k_u4(vf, &v_smem[16][dt * 4], kSmemStride16H2); volta_mma_pv_f32(t, pf2, vf);
+            volta_load_k_u4(vf, &v_smem[24][dt * 4], kSmemStride16H2); volta_mma_pv_f32(t, pf3, vf);
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                o_f32[dt][idx_lo[c]] = fmaf(o_f32[dt][idx_lo[c]], a_lo, t[idx_lo[c]]);
+                o_f32[dt][idx_hi[c]] = fmaf(o_f32[dt][idx_hi[c]], a_hi, t[idx_hi[c]]);
+            }
+        }
+    }
+    if (stats != nullptr && lane == 0) {
+        atomicAdd(&stats[0], static_cast<unsigned long long>(num_tiles));
+        atomicAdd(&stats[1], static_cast<unsigned long long>(n_alive));
+        atomicAdd(&stats[2], static_cast<unsigned long long>(n16));
+        atomicAdd(&stats[3], static_cast<unsigned long long>(n12));
+        atomicAdd(&stats[4], static_cast<unsigned long long>(n8));
+        if (warp == 0) { atomicAdd(&stats[5], static_cast<unsigned long long>(n_cta)); }
+    }
+
+    // Normalise in FP32, then to the per-row FP16 layout.
+    half2 o_reg[16][4];
+    {
+        const float inv  = (my_l > 0.0f) ? __fdividef(1.0f, my_l) : 0.0f;
+        const float i_lo = __shfl_sync(0xffffffffu, inv, lane & ~2);
+        const float i_hi = __shfl_sync(0xffffffffu, inv, (lane & ~2) | 2);
+#pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) { o_f32[dt][idx_lo[c]] *= i_lo; o_f32[dt][idx_hi[c]] *= i_hi; }
+            volta_softmax_to_half2(o_reg[dt], o_f32[dt]);
+        }
+    }
+
+    if (tok < num_tokens) {
+        if (kv_head == 0 && qh_local == 0) { inv_sx[tok] = 1.0f; }
+        const auto* gate_h2 = reinterpret_cast<const half2*>(
+            qkvg + static_cast<std::int64_t>(tok) * 8704 + 4608 + q_head * kHeadDim);
+        auto* out_u4 = reinterpret_cast<uint4*>(
+            attn_out + (static_cast<std::int64_t>(tok) * kQHeads + q_head) * kHeadDim);
+#pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            const uint4 gv = __ldg(reinterpret_cast<const uint4*>(gate_h2 + dt * 4));
+            const auto* gh = reinterpret_cast<const half2*>(&gv);
+            uint4 ov;
+            auto* oh = reinterpret_cast<half2*>(&ov);
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const float2 o = __half22float2(o_reg[dt][l]);
+                const float2 g = __half22float2(gh[l]);
+                oh[l]          = __floats2half2_rn(o.x * fast_sigmoid(g.x),
+                                                   o.y * fast_sigmoid(g.y));
             }
             out_u4[dt] = ov;
         }
@@ -3163,6 +3521,31 @@ void launch_decode_splitk_hmma_v3_unified(
 
 } // namespace
 
+static float& exact_skip_storage() {
+    static float v = [] {
+        const char* e = std::getenv("NINFER_MUSE_EXACT_SKIP");
+        return (e != nullptr) ? static_cast<float>(std::atof(e)) : 1000.0f; // 0 = the older FP16-sum kernel
+    }();
+    return v;
+}
+static unsigned long long*& exact_stats_storage() {
+    static unsigned long long* p = nullptr;
+    return p;
+}
+
+// Exact prefill skips the values of tiles below 2^-bits of the best match (0 = off, read everything).
+void set_exact_skip(float bits) noexcept { exact_skip_storage() = std::max(0.0f, bits); }
+
+// Warp-tiles: total, read, within 2^-16, 2^-12, 2^-8 of the best match, and block-tiles whose values were loaded.
+// The first call turns counting on; every call resets the counters.
+void exact_skip_stats(unsigned long long out[6]) {
+    auto*& p = exact_stats_storage();
+    if (p == nullptr) { CUDA_CHECK(cudaMalloc(&p, 6 * sizeof(unsigned long long))); CUDA_CHECK(cudaMemset(p, 0, 48)); }
+    CUDA_CHECK(cudaDeviceSynchronize());
+    CUDA_CHECK(cudaMemcpy(out, p, 48, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemset(p, 0, 48));
+}
+
 void gqa16_attention_gated_prescale(const half* q, const half* qkvg, int num_tokens,
                                     const std::int32_t* positions, int max_kv_len,
                                     int sliding_window, float attn_scale,
@@ -3213,14 +3596,31 @@ void gqa16_attention_gated_prescale(const half* q, const half* qkvg, int num_tok
                              cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaFuncSetAttribute(gqa16_prefill_hmma_v3_8w_kernel,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, kV3SmemBytes);
+        cudaFuncSetAttribute(gqa16_prefill_hmma_skip_kernel<false>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(gqa16_prefill_hmma_skip_kernel<true>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+        cudaFuncSetAttribute(gqa16_prefill_hmma_skip_kernel<false>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, kV3SmemBytes);
+        cudaFuncSetAttribute(gqa16_prefill_hmma_skip_kernel<true>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, kV3SmemBytes);
         s_carveout_set = true;
+    }
+
+    if (sliding_window == 0 && kv_mode == 1 && num_tokens >= 128 && exact_skip_storage() > 0.0f) {
+        dim3 grid(static_cast<unsigned>((num_tokens + 15) / 16), static_cast<unsigned>(kKvHeads), 1u);
+        gqa16_prefill_hmma_skip_kernel<true><<<grid, 256, kV3SmemBytes, stream>>>(
+            q, qkvg, positions, num_tokens, 0, attn_scale, nullptr, nullptr, 0, nullptr, nullptr, 0, 0,
+            attn_out_scaled, inv_sx, exact_skip_storage(), exact_stats_storage(), f_bt, f_k8, f_v8, f_ks, f_vs);
+        CUDA_CHECK(cudaGetLastError());
+        return;
     }
 
     half* k_planar      = nullptr;
     half* v_planar      = nullptr;
     int planar_base     = 0;
     int planar_stride   = 0;
-    if (sliding_window == 0 && kv_mode >= 1 && max_kv_len > 0) {
+    if (sliding_window == 0 && max_kv_len > 0 && (kv_mode >= 1 || (f_k16 != nullptr && exact_skip_storage() > 0.0f))) {
         const std::size_t one_plane =
             static_cast<std::size_t>(kKvHeads) * static_cast<std::size_t>(max_kv_len) * kHeadDim * sizeof(half);
         const std::size_t aligned_one = (one_plane + 255ULL) & ~255ULL;
@@ -3231,13 +3631,21 @@ void gqa16_attention_gated_prescale(const half* q, const half* qkvg, int num_tok
             planar_stride = max_kv_len;
             dequant_full_kv_i8_to_planar_f16_kernel<<<dim3(static_cast<unsigned>(max_kv_len), 2u),
                                                       32, 0, stream>>>(
-                kv_mode, f_bt, f_k8, f_v8, f_ks, f_vs, 0, max_kv_len, k_planar, v_planar);
+                kv_mode, f_bt, f_k8, f_v8, f_ks, f_vs, 0, max_kv_len, k_planar, v_planar, f_k16, f_v16);
             CUDA_CHECK(cudaGetLastError());
         }
     }
 
     if (num_tokens >= 128 && (s_k != nullptr || k_planar != nullptr)) {
         dim3 grid(static_cast<unsigned>((num_tokens + 15) / 16), static_cast<unsigned>(kKvHeads), 1u);
+        if (sliding_window == 0 && k_planar != nullptr && exact_skip_storage() > 0.0f) {
+            gqa16_prefill_hmma_skip_kernel<false><<<grid, 256, kV3SmemBytes, stream>>>(
+                q, qkvg, positions, num_tokens, sliding_window, attn_scale, s_k, s_v, s_mask, k_planar,
+                v_planar, planar_base, planar_stride, attn_out_scaled, inv_sx, exact_skip_storage(),
+                exact_stats_storage(), nullptr, nullptr, nullptr, nullptr, nullptr);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         gqa16_prefill_hmma_v3_8w_kernel<<<grid, 256, kV3SmemBytes, stream>>>(
             q, qkvg, positions, num_tokens, sliding_window, attn_scale, s_k, s_v, s_mask, k_planar,
             v_planar, planar_base, planar_stride, attn_out_scaled, inv_sx);

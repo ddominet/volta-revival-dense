@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Muse-Glimmer serving benchmark used for the volta-revival-dense 5.0 README tables.
+"""Muse-Glimmer serving benchmark used for the volta-revival-dense 5.0 and 5.1 README tables.
 
   run_muse_glimmer_bench.py --url http://127.0.0.1:8080 --corpus wikitext-2-test.txt --out results.jsonl \
       [--sections decode,cold,warm,sessions,uneven,images,during] [--images DIR]

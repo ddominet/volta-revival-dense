@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -217,30 +218,39 @@ __global__ void fmm_argmax512_hist_kernel(const half* __restrict__ dots, int cou
     }
 }
 
-// Prefix-sum of 512-entry histogram (1 warp/block!)
+// Prefix sum of the 512-entry histogram -> bucket offsets, and the first new page number of every cluster
+// (page_base[kM] = pages in use afterwards), so that page numbers do not depend on the thread schedule.
 __global__ void fmm_prefix_sum512_kernel(const std::int32_t* __restrict__ hist,
                                          std::int32_t* __restrict__ offsets,
-                                         std::int32_t* __restrict__ cursors) {
+                                         std::int32_t* __restrict__ page_base, NopeFmmHeadState hs) {
     if (threadIdx.x == 0) {
         int acc = 0;
+        int np  = hs.num_pages[0];
         for (int c = 0; c < kM; ++c) {
-            offsets[c] = acc;
-            cursors[c] = acc;
+            offsets[c]      = acc;
+            page_base[c]    = np;
+            const int head  = hs.head_page[c];
+            const int space = (head >= 0) ? kPageSz - hs.page_len[head] : 0;
+            if (hist[c] > space) { np += (hist[c] - space + kPageSz - 1) / kPageSz; }
             acc += hist[c];
         }
-        offsets[kM] = acc;
+        offsets[kM]   = acc;
+        page_base[kM] = np;
     }
 }
 
-// Scatter token positions into contiguous per-cluster buckets!
+// Scatter token positions into contiguous per-cluster buckets, in text order: a token's slot is the number of
+// earlier tokens of the same cluster. (A shared atomic cursor left the order, and so which tokens share a
+// 64-token page, to the thread schedule: results differed from run to run.)
 __global__ void fmm_scatter_buckets_kernel(const std::int32_t* __restrict__ assign, int pos_begin,
-                                           int count, std::int32_t* __restrict__ cursors,
+                                           int count, const std::int32_t* __restrict__ offsets,
                                            std::int32_t* __restrict__ bucket_pos) {
     const int t = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (t >= count) { return; }
-    const int c   = assign[t];
-    const int dst = atomicAdd(&cursors[c], 1);
-    bucket_pos[dst] = pos_begin + t;
+    const int c = assign[t];
+    int rank    = 0;
+    for (int o = 0; o < t; ++o) { rank += (assign[o] == c) ? 1 : 0; }
+    bucket_pos[offsets[c] + rank] = pos_begin + t;
 }
 
 // Lloyd refinement step: recompute unit-RMS centroids from bucketed tokens (1 warp per cluster!)
@@ -327,15 +337,16 @@ __device__ __forceinline__ void fmm_load_kv_4f(
 }
 
 __global__ void fmm_commit_clusters_kernel(
-    NopeFmmHeadState hs, int max_pages, int kv_head, int full_kv_mode,
+    NopeFmmHeadState hs, float var_gain, int max_pages, int kv_head, int full_kv_mode,
     const std::int32_t* __restrict__ f_block_table, const half* __restrict__ f_k_f16,
     const half* __restrict__ f_v_f16, const std::int8_t* __restrict__ f_k_i8,
     const std::int8_t* __restrict__ f_v_i8, const half* __restrict__ f_k_scale,
     const half* __restrict__ f_v_scale, const std::int32_t* __restrict__ offsets,
-    const std::int32_t* __restrict__ bucket_pos) {
+    const std::int32_t* __restrict__ bucket_pos, const std::int32_t* __restrict__ page_base) {
     const int c    = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x); // 0..31 -> 4 dims/lane
     if (c >= kM) { return; }
+    if (c == 0 && lane == 0) { hs.num_pages[0] = min(page_base[kM], max_pages); }
     const int b0 = offsets[c];
     const int b1 = offsets[c + 1];
     const int add_n = b1 - b0;
@@ -347,11 +358,12 @@ __global__ void fmm_commit_clusters_kernel(
     if (lane == 0) {
         int prev_head   = hs.head_page[c];
         s_stop_page     = (prev_head >= 0) ? hs.page_next[prev_head] : -1;
+        int next_new    = page_base[c];
         int cur_page    = prev_head;
         int cur_len     = (cur_page >= 0) ? hs.page_len[cur_page] : kPageSz;
         for (int i = b0; i < b1; ++i) {
             if (cur_page < 0 || cur_len >= kPageSz) {
-                const int np = atomicAdd(&hs.num_pages[0], 1);
+                const int np = next_new++;
                 if (np < max_pages) {
                     hs.page_next[np] = cur_page;
                     hs.page_len[np]  = 0;
@@ -438,7 +450,9 @@ __global__ void fmm_commit_clusters_kernel(
     if (lane == 0) {
         // Isotropic 2nd-order cumulant bonus in log2 domain for fast 1-pass Phase-2 ranking:
         // E[0.5 * s^2 * sum_d q_d^2 * var_d] ~= (0.5 / 128) * log2(e) * sum_d var_d
-        hs.trace_var_l2[c] = fminf(5.77f, vr_sum * (0.5f / 128.0f * 1.4426950408889634f));
+        // `var_gain` = (attention scale * sqrt(128))^2: 1 for a standard 1/sqrt(128) scale, 3.87^2 = 15
+        // for Muse if a cluster's scores were exactly normal.
+        hs.trace_var_l2[c] = fminf(5.77f, vr_sum * (var_gain * (0.5f / 128.0f * 1.4426950408889634f)));
     }
 
     uint2 mu_p, vr_p, vm_p;
@@ -460,7 +474,7 @@ __global__ void fmm_commit_clusters_kernel(
 //    - Phase A: Coarse 2nd-order cumulant scan of ALL 512 clusters (16 HMMA tiles!)
 //               Normalized per-row (s_eff - m_coarse) so EVERY GQA head retrieves its own needles!
 //    - Phase B: Accumulate ALL Far-Field clusters (!is_near) via exact 2nd-order cumulant
-//               log(N_c) + scale*(q.mu) + 0.5*scale^2*(q^2.var) -> vmean[c] into (my_m, my_l, o_reg)!
+//               log(N_c) + scale*(q.mu) + 0.5*scale^2*(q^2.var) -> vmean[c] into (my_m, my_l, acc)!
 //    - Phase C: 100% EXACT Volta HMMA FlashAttention-2 over:
 //               (1) Sink [0..64), (2) ALL pages of selected Near-Field clusters,
 //               (3) Disjoint Local Tail + Current Causal Chunk [indexed_end, cta_pos_hi+1)!
@@ -514,9 +528,44 @@ __device__ __forceinline__ void atomicMaxFloat(float* addr, float val) {
     }
 }
 
+// Running attention output in FP32 (QK layout: row lane & ~2 in registers 0,1,4,5, row lane | 2 in 2,3,6,7).
+// a_lo / a_hi: scale the next tile's fused multiply-add applies to what was summed so far.
+struct FmmAcc {
+    float o[16][8];
+    float a_lo, a_hi;
+};
+
+// PV of one 32-row tile from zero, then one rounded FP32 multiply-add into the running output. The tensor cores
+// truncate towards zero and FP16 sums lose anything below 2^-11, which drifts over hundreds of tiles.
+template <bool kSwz>
+__device__ __forceinline__ void fmm_load_v(half2 (&vf)[4], const half2* __restrict__ base) {
+    if (kSwz) { volta_load_k_u4(vf, base, kSmemStride16H2); } else { volta_load_v(vf, base, kSmemStride16H2); }
+}
+template <bool kSwz = false>
+__device__ __forceinline__ void fmm_pv_32(half2 (*kv_smem)[kSmemStride16H2], const half2 (&pf0)[4],
+                                          const half2 (&pf1)[4], const half2 (&pf2)[4],
+                                          const half2 (&pf3)[4], FmmAcc& acc) {
+    const int idx_lo[4] = {0, 1, 4, 5};
+    const int idx_hi[4] = {2, 3, 6, 7};
+#pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+        half2 vf[4];
+        float t[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        fmm_load_v<kSwz>(vf, &kv_smem[0][dt * 4]); volta_mma_pv_f32(t, pf0, vf);
+        fmm_load_v<kSwz>(vf, &kv_smem[8][dt * 4]); volta_mma_pv_f32(t, pf1, vf);
+        fmm_load_v<kSwz>(vf, &kv_smem[16][dt * 4]); volta_mma_pv_f32(t, pf2, vf);
+        fmm_load_v<kSwz>(vf, &kv_smem[24][dt * 4]); volta_mma_pv_f32(t, pf3, vf);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            acc.o[dt][idx_lo[c]] = fmaf(acc.o[dt][idx_lo[c]], acc.a_lo, t[idx_lo[c]]);
+            acc.o[dt][idx_hi[c]] = fmaf(acc.o[dt][idx_hi[c]], acc.a_hi, t[idx_hi[c]]);
+        }
+    }
+}
+
 __device__ __forceinline__ void fmm_softmax_update_32(
     float (&d0)[8], float (&d1)[8], float (&d2)[8], float (&d3)[8], int lane, bool is_hi,
-    float& my_m, float& my_l, half2 (&o_reg)[16][4], half2 (&pf0)[4], half2 (&pf1)[4],
+    float& my_m, float& my_l, FmmAcc& acc, half2 (&pf0)[4], half2 (&pf1)[4],
     half2 (&pf2)[4], half2 (&pf3)[4]) {
     const int idx_lo[4] = {0, 1, 4, 5};
     const int idx_hi[4] = {2, 3, 6, 7};
@@ -555,14 +604,8 @@ __device__ __forceinline__ void fmm_softmax_update_32(
     const float new_m = is_hi ? new_m_hi : new_m_lo;
     const float rsum  = is_hi ? sum_hi : sum_lo;
     const float alpha = (my_m > -1.0e29f && new_m > -1.0e29f) ? fast_ex2(my_m - new_m) : 0.0f;
-    const half2 ah2   = __float2half2_rn(alpha);
-#pragma unroll
-    for (int dt = 0; dt < 16; ++dt) {
-        o_reg[dt][0] = __hmul2(o_reg[dt][0], ah2);
-        o_reg[dt][1] = __hmul2(o_reg[dt][1], ah2);
-        o_reg[dt][2] = __hmul2(o_reg[dt][2], ah2);
-        o_reg[dt][3] = __hmul2(o_reg[dt][3], ah2);
-    }
+    acc.a_lo          = __shfl_sync(0xffffffffu, alpha, lane & ~2);
+    acc.a_hi          = __shfl_sync(0xffffffffu, alpha, (lane & ~2) | 2);
     my_l = my_l * alpha + rsum;
     my_m = new_m;
 
@@ -579,7 +622,7 @@ __device__ __forceinline__ void fmm_attend_exact_tile32(
     const std::int32_t* __restrict__ f_block_table, const half* __restrict__ f_k_f16,
     const half* __restrict__ f_v_f16, const std::int8_t* __restrict__ f_k_i8,
     const std::int8_t* __restrict__ f_v_i8, const half* __restrict__ f_k_scale,
-    const half* __restrict__ f_v_scale, float& my_m, float& my_l, half2 (&o_reg)[16][4]) {
+    const half* __restrict__ f_v_scale, float& my_m, float& my_l, FmmAcc& acc) {
     const half2 z       = __float2half2_rn(0.0f);
     const int col_base  = lane & 2;
     const int cols[4]   = {col_base + 0, col_base + 1, col_base + 4, col_base + 5};
@@ -643,7 +686,7 @@ __device__ __forceinline__ void fmm_attend_exact_tile32(
     }
 
     half2 pf0[4], pf1[4], pf2[4], pf3[4];
-    fmm_softmax_update_32(d0, d1, d2, d3, lane, is_hi, my_m, my_l, o_reg, pf0, pf1, pf2, pf3);
+    fmm_softmax_update_32(d0, d1, d2, d3, lane, is_hi, my_m, my_l, acc, pf0, pf1, pf2, pf3);
     __syncthreads();
 
 #pragma unroll
@@ -659,14 +702,7 @@ __device__ __forceinline__ void fmm_attend_exact_tile32(
     }
     __syncthreads();
 
-#pragma unroll
-    for (int dt = 0; dt < 16; ++dt) {
-        half2 vf[4];
-        volta_load_v(vf, &kv_smem[0][dt * 4], kSmemStride16H2);  volta_mma_pv(o_reg[dt], pf0, vf);
-        volta_load_v(vf, &kv_smem[8][dt * 4], kSmemStride16H2);  volta_mma_pv(o_reg[dt], pf1, vf);
-        volta_load_v(vf, &kv_smem[16][dt * 4], kSmemStride16H2); volta_mma_pv(o_reg[dt], pf2, vf);
-        volta_load_v(vf, &kv_smem[24][dt * 4], kSmemStride16H2); volta_mma_pv(o_reg[dt], pf3, vf);
-    }
+    fmm_pv_32(kv_smem, pf0, pf1, pf2, pf3, acc);
     __syncthreads();
 }
 
@@ -731,6 +767,32 @@ __global__ void fmm_dequant_local_kv_planar_kernel(
     }
 }
 
+// The two halves of load_planar_32_f16: issue the loads early, store once the shared buffer is free.
+__device__ __forceinline__ void fetch_planar_32(uint4 (&v)[2], const half* __restrict__ planar_kv, int kv_head,
+                                                int planar_stride, int row_base, int valid) {
+    const int tid = static_cast<int>(threadIdx.x);
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int r = (tid >> 4) + p * 16;
+        v[p]        = make_uint4(0u, 0u, 0u, 0u);
+        if (r < valid) {
+            const std::int64_t ridx = static_cast<std::int64_t>(kv_head) * planar_stride + row_base + r;
+            v[p] = __ldg(reinterpret_cast<const uint4*>(planar_kv + ridx * kHeadDim) + (tid & 15));
+        }
+    }
+}
+template <bool kSwz>
+__device__ __forceinline__ void store_planar_32(half2 (*kv_smem)[kSmemStride16H2], const uint4 (&v)[2]) {
+    const int tid = static_cast<int>(threadIdx.x);
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int r = (tid >> 4) + p * 16;
+        if (kSwz) { volta_store_v_swz(&kv_smem[0][0], kSmemStride16H2, r, tid & 15, v[p]); }
+        else { *reinterpret_cast<uint4*>(&kv_smem[r][(tid & 15) * 4]) = v[p]; }
+    }
+}
+
+template <bool kSwz = false>
 __device__ __forceinline__ void load_planar_32_f16(half2 (*kv_smem)[kSmemStride16H2],
                                                    const half* __restrict__ planar_kv,
                                                    int kv_head, int planar_stride, int row_base,
@@ -748,7 +810,8 @@ __device__ __forceinline__ void load_planar_32_f16(half2 (*kv_smem)[kSmemStride1
                 static_cast<std::int64_t>(kv_head) * planar_stride + row_base + r;
             v = __ldg(reinterpret_cast<const uint4*>(planar_kv + ridx * kHeadDim) + c8);
         }
-        *reinterpret_cast<uint4*>(&kv_smem[r][c8 * 4]) = v;
+        if (kSwz) { volta_store_v_swz(&kv_smem[0][0], kSmemStride16H2, r, c8, v); }
+        else { *reinterpret_cast<uint4*>(&kv_smem[r][c8 * 4]) = v; }
     }
 }
 
@@ -757,13 +820,16 @@ __device__ __forceinline__ void fmm_attend_planar_tile32(
     const half* __restrict__ k_planar, const half* __restrict__ v_planar, int kv_head,
     int planar_stride, int row_base, int base_pos, int tile_valid, bool check_causal,
     int my_max_kv, int lane, bool is_hi, float scale_l2, float& my_m, float& my_l,
-    half2 (&o_reg)[16][4]) {
+    FmmAcc& acc) {
     const int col_base  = lane & 2;
     const int cols[4]   = {col_base + 0, col_base + 1, col_base + 4, col_base + 5};
     const int idx_lo[4] = {0, 1, 4, 5};
     const int idx_hi[4] = {2, 3, 6, 7};
 
-    load_planar_32_f16(kv_smem, k_planar, kv_head, planar_stride, row_base, tile_valid);
+    uint4 kr[2], vr[2];
+    fetch_planar_32(kr, k_planar, kv_head, planar_stride, row_base, tile_valid);
+    fetch_planar_32(vr, v_planar, kv_head, planar_stride, row_base, tile_valid);
+    store_planar_32<false>(kv_smem, kr);
     __syncthreads();
 
     float d0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -805,23 +871,17 @@ __device__ __forceinline__ void fmm_attend_planar_tile32(
     }
 
     half2 pf0[4], pf1[4], pf2[4], pf3[4];
-    fmm_softmax_update_32(d0, d1, d2, d3, lane, is_hi, my_m, my_l, o_reg, pf0, pf1, pf2, pf3);
+    fmm_softmax_update_32(d0, d1, d2, d3, lane, is_hi, my_m, my_l, acc, pf0, pf1, pf2, pf3);
     __syncthreads();
 
-    load_planar_32_f16(kv_smem, v_planar, kv_head, planar_stride, row_base, tile_valid);
+    store_planar_32<true>(kv_smem, vr);
     __syncthreads();
 
-#pragma unroll
-    for (int dt = 0; dt < 16; ++dt) {
-        half2 vf[4];
-        volta_load_v(vf, &kv_smem[0][dt * 4], kSmemStride16H2);  volta_mma_pv(o_reg[dt], pf0, vf);
-        volta_load_v(vf, &kv_smem[8][dt * 4], kSmemStride16H2);  volta_mma_pv(o_reg[dt], pf1, vf);
-        volta_load_v(vf, &kv_smem[16][dt * 4], kSmemStride16H2); volta_mma_pv(o_reg[dt], pf2, vf);
-        volta_load_v(vf, &kv_smem[24][dt * 4], kSmemStride16H2); volta_mma_pv(o_reg[dt], pf3, vf);
-    }
+    fmm_pv_32<true>(kv_smem, pf0, pf1, pf2, pf3, acc);
     __syncthreads();
 }
 
+template <bool kSwz = false>
 __device__ __forceinline__ void load_32_pages_f16_indirect(
     half2 (*kv_smem)[kSmemStride16H2], const half* __restrict__ src_mat,
     const std::uint16_t* __restrict__ pg_ids, int pb, int pvalid) {
@@ -839,7 +899,8 @@ __device__ __forceinline__ void load_32_pages_f16_indirect(
                           src_mat + static_cast<std::int64_t>(pid) * kHeadDim) +
                       c8);
         }
-        *reinterpret_cast<uint4*>(&kv_smem[r][c8 * 4]) = v;
+        if (kSwz) { volta_store_v_swz(&kv_smem[0][0], kSmemStride16H2, r, c8, v); }
+        else { *reinterpret_cast<uint4*>(&kv_smem[r][c8 * 4]) = v; }
     }
 }
 
@@ -884,7 +945,8 @@ gqa16_prefill_fmm2_hmma_kernel(
     const half* __restrict__ f_v_scale, const half* __restrict__ local_k_planar,
     const half* __restrict__ local_v_planar, int local_planar_stride,
     const NopeFmmHeadState* __restrict__ d_heads, int indexed_end, int near_token_budget,
-    int max_near_clusters, half* __restrict__ attn_out, float* __restrict__ inv_sx) {
+    int max_near_clusters, int max_exact_pages, float exact_page_cut, half* __restrict__ attn_out,
+    float* __restrict__ inv_sx) {
     // 81.8 KiB dynamic SMEM -> 1 CTA/SM = 8 warps/SM (100% occupancy + 2x K/V reuse on GV100)!
     extern __shared__ __align__(16) unsigned char smem_raw[];
     auto (*q_smem)[kSmemStride16H2]  = reinterpret_cast<half2 (*)[kSmemStride16H2]>(smem_raw);
@@ -935,12 +997,13 @@ gqa16_prefill_fmm2_hmma_kernel(
     if (tid < kM / 32) { near_mask[tid] = 0u; }
     __syncthreads();
 
-    const half2 z = __float2half2_rn(0.0f);
-    half2 o_reg[16][4];
+    FmmAcc acc;
 #pragma unroll
     for (int dt = 0; dt < 16; ++dt) {
-        o_reg[dt][0] = z; o_reg[dt][1] = z; o_reg[dt][2] = z; o_reg[dt][3] = z;
+#pragma unroll
+        for (int l = 0; l < 8; ++l) { acc.o[dt][l] = 0.0f; }
     }
+    acc.a_lo = acc.a_hi = 0.0f;
     float my_m = -1.0e30f;
     float my_l = 0.0f;
 
@@ -962,7 +1025,7 @@ gqa16_prefill_fmm2_hmma_kernel(
         const int tv = min(32, kSink - base);
         fmm_attend_planar_tile32(my_q, kv_smem, local_k_planar, local_v_planar, kv_head,
                                  local_planar_stride, base, base, tv, false, my_max_kv, lane, is_hi,
-                                 scale_l2, my_m, my_l, o_reg);
+                                 scale_l2, my_m, my_l, acc);
     }
     const int tail_end = cta_pos_hi + 1;
     for (int base = indexed_end; base < tail_end; base += 32) {
@@ -971,7 +1034,7 @@ gqa16_prefill_fmm2_hmma_kernel(
         const bool need_causal = (base + 31 > positions[cta_tok0]);
         fmm_attend_planar_tile32(my_q, kv_smem, local_k_planar, local_v_planar, kv_head,
                                  local_planar_stride, planar_row, base, tv, need_causal, my_max_kv,
-                                 lane, is_hi, scale_l2, my_m, my_l, o_reg);
+                                 lane, is_hi, scale_l2, my_m, my_l, acc);
     }
 
     // =========================================================================
@@ -1019,24 +1082,33 @@ gqa16_prefill_fmm2_hmma_kernel(
     // at min(near_token_budget, 512) (Top-8 clusters = 512 exact far tokens + exact Page Cumulant
     // on all other pages!) -> strict O(1) cost hitting 1,500+ tok/s even at 512K!
     const bool use_2level_pages = (indexed_end > 32768);
+    // Rank all clusters in parallel (each thread ranks 2 of the 512): the same clusters in the same order
+    // as picking the best remaining one up to 64 times with a single thread (ties go to the lower index).
+    // Twice as many clusters beyond 256K tokens, where one cluster averages over ever more text; the
+    // budget sets how many are read past 32K: budget / 128 (each contributes its best pages).
+    const int grow     = (indexed_end > 262144) ? 6 : 7;
+    const int lim      = use_2level_pages ? min(64, max(8, near_token_budget >> grow)) : min(64, max_near_clusters);
+    const int eff_budg = use_2level_pages ? lim * kPageSz : near_token_budget;
+    if (tid < 64) { near_list[tid] = -1; }
+    __syncthreads();
+    for (int c = tid; c < kM; c += 256) {
+        const float sc = c_score[c];
+        if (sc < -14.0f) { continue; }
+        int rank = 0;
+        for (int o = 0; o < kM && rank < lim; ++o) {
+            const float so = c_score[o];
+            rank += (so > sc || (so == sc && o < c)) ? 1 : 0;
+        }
+        if (rank < lim) { near_list[rank] = c; }
+    }
+    __syncthreads();
     if (tid == 0) {
-        int picked          = 0;
-        int toks            = 0;
-        const int lim       = use_2level_pages ? min(8, max_near_clusters) : min(64, max_near_clusters);
-        const int eff_budg  = use_2level_pages ? min(near_token_budget, 512) : near_token_budget;
-        while (picked < lim && toks < eff_budg) {
-            float best_s = -1.0e29f;
-            int best_c   = -1;
-            for (int c = 0; c < kM; ++c) {
-                if ((near_mask[c >> 5] & (1u << (c & 31))) == 0u && c_score[c] > best_s) {
-                    best_s = c_score[c];
-                    best_c = c;
-                }
-            }
-            if (best_c < 0 || best_s < -14.0f) { break; }
-            near_mask[best_c >> 5] |= (1u << (best_c & 31));
-            near_list[picked++] = best_c;
-            const int c_cnt = hs->count[best_c];
+        int picked = 0;
+        int toks   = 0;
+        while (picked < lim && toks < eff_budg && near_list[picked] >= 0) {
+            const int c = near_list[picked++];
+            near_mask[c >> 5] |= (1u << (c & 31));
+            const int c_cnt = hs->count[c];
             toks += use_2level_pages ? min(c_cnt, kPageSz) : c_cnt;
         }
         num_near_smem = picked;
@@ -1075,17 +1147,10 @@ gqa16_prefill_fmm2_hmma_kernel(
             d3[il] = f3 ? (d3[il] + lc3) : -1.0e30f; d3[ih] = f3 ? (d3[ih] + lc3) : -1.0e30f;
         }
         half2 pf0[4], pf1[4], pf2[4], pf3[4];
-        fmm_softmax_update_32(d0, d1, d2, d3, lane, is_hi, my_m, my_l, o_reg, pf0, pf1, pf2, pf3);
+        fmm_softmax_update_32(d0, d1, d2, d3, lane, is_hi, my_m, my_l, acc, pf0, pf1, pf2, pf3);
         load_32_rows_f16_direct(kv_smem, hs->vmean_f16, cb);
         __syncthreads();
-#pragma unroll
-        for (int dt = 0; dt < 16; ++dt) {
-            half2 vf[4];
-            volta_load_v(vf, &kv_smem[0][dt * 4], kSmemStride16H2);  volta_mma_pv(o_reg[dt], pf0, vf);
-            volta_load_v(vf, &kv_smem[8][dt * 4], kSmemStride16H2);  volta_mma_pv(o_reg[dt], pf1, vf);
-            volta_load_v(vf, &kv_smem[16][dt * 4], kSmemStride16H2); volta_mma_pv(o_reg[dt], pf2, vf);
-            volta_load_v(vf, &kv_smem[24][dt * 4], kSmemStride16H2); volta_mma_pv(o_reg[dt], pf3, vf);
-        }
+        fmm_pv_32(kv_smem, pf0, pf1, pf2, pf3, acc);
         __syncthreads();
     }
 
@@ -1095,6 +1160,34 @@ gqa16_prefill_fmm2_hmma_kernel(
     //   - 512-page batched loop for mega-clusters -> ZERO tokens ever dropped!
     // =========================================================================
     const int n_near = num_near_smem;
+    // Pages of the current cluster that are read exactly: the best one, and up to max_exact_pages - 1
+    // more whose estimated weight is within 2^exact_page_cut of the best match found so far.
+    constexpr int kSel = 8;
+    int sel[kSel] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    auto pick_pages = [&](int n) {
+        if (tid == 0) {
+            for (int p = 0; p < kSel; ++p) { near_mask[4 + p] = 0xffffffffu; }
+            for (int p = 0; p < max_exact_pages; ++p) {
+                int b    = -1;
+                float bs = -1.5e30f;
+                for (int i = 0; i < n; ++i) {
+                    if (c_score[i] > bs) { bs = c_score[i]; b = i; }
+                }
+                if (b < 0 || (p > 0 && bs < exact_page_cut)) { break; }
+                near_mask[4 + p] = static_cast<std::uint32_t>(b);
+                c_score[b]       = -2.0e30f;
+            }
+        }
+        __syncthreads();
+        for (int p = 0; p < kSel; ++p) { sel[p] = static_cast<int>(near_mask[4 + p]); }
+        __syncthreads();
+    };
+    auto picked_page = [&](int i) {
+        bool hit = false;
+#pragma unroll
+        for (int p = 0; p < kSel; ++p) { hit |= (i == sel[p]); }
+        return hit;
+    };
     for (int ni = 0; ni < n_near; ++ni) {
         const int c = near_list[ni];
         if (!use_2level_pages || hs->count[c] <= kPageSz) {
@@ -1113,7 +1206,7 @@ gqa16_prefill_fmm2_hmma_kernel(
                     fmm_attend_exact_tile32(my_q, kv_smem, pos_arr, tv, false, my_max_kv, kv_head,
                                             warp, lane, is_hi, scale_l2, full_kv_mode,
                                             f_block_table, f_k_f16, f_v_f16, f_k_i8, f_v_i8,
-                                            f_k_scale, f_v_scale, my_m, my_l, o_reg);
+                                            f_k_scale, f_v_scale, my_m, my_l, acc);
                 }
                 pg = hs->page_next[pg];
             }
@@ -1173,43 +1266,28 @@ gqa16_prefill_fmm2_hmma_kernel(
                         }
                     }
                     __syncthreads();
-                    if (tid == 0) {
-                        int b0   = 0;
-                        float s0 = -1e30f;
-                        for (int i = 0; i < n_pg; ++i) {
-                            if (c_score[i] > s0) { s0 = c_score[i]; b0 = i; }
-                        }
-                        near_mask[0] = static_cast<std::uint32_t>(b0);
-                    }
-                    __syncthreads();
-                    const int best_p0 = static_cast<int>(near_mask[0]);
+                    pick_pages(n_pg);
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         const int il = idx_lo[j], ih = idx_hi[j];
                         const int i0 = cols[j], i1 = i0 + 8, i2 = i0 + 16, i3 = i0 + 24;
-                        if (i0 >= n_pg || i0 == best_p0) { d0[il] = -1e30f; d0[ih] = -1e30f; }
-                        if (i1 >= n_pg || i1 == best_p0) { d1[il] = -1e30f; d1[ih] = -1e30f; }
-                        if (i2 >= n_pg || i2 == best_p0) { d2[il] = -1e30f; d2[ih] = -1e30f; }
-                        if (i3 >= n_pg || i3 == best_p0) { d3[il] = -1e30f; d3[ih] = -1e30f; }
+                        if (i0 >= n_pg || picked_page(i0)) { d0[il] = -1e30f; d0[ih] = -1e30f; }
+                        if (i1 >= n_pg || picked_page(i1)) { d1[il] = -1e30f; d1[ih] = -1e30f; }
+                        if (i2 >= n_pg || picked_page(i2)) { d2[il] = -1e30f; d2[ih] = -1e30f; }
+                        if (i3 >= n_pg || picked_page(i3)) { d3[il] = -1e30f; d3[ih] = -1e30f; }
                     }
                     half2 pf0[4], pf1[4], pf2[4], pf3[4];
-                    fmm_softmax_update_32(d0, d1, d2, d3, lane, is_hi, my_m, my_l, o_reg, pf0, pf1,
+                    fmm_softmax_update_32(d0, d1, d2, d3, lane, is_hi, my_m, my_l, acc, pf0, pf1,
                                           pf2, pf3);
                     load_32_pages_f16_indirect(kv_smem, hs->page_vmean_f16, pg_ids, 0, n_pg);
                     __syncthreads();
-#pragma unroll
-                    for (int dt = 0; dt < 16; ++dt) {
-                        half2 vf[4];
-                        volta_load_v(vf, &kv_smem[0][dt * 4], kSmemStride16H2);  volta_mma_pv(o_reg[dt], pf0, vf);
-                        volta_load_v(vf, &kv_smem[8][dt * 4], kSmemStride16H2);  volta_mma_pv(o_reg[dt], pf1, vf);
-                        volta_load_v(vf, &kv_smem[16][dt * 4], kSmemStride16H2); volta_mma_pv(o_reg[dt], pf2, vf);
-                        volta_load_v(vf, &kv_smem[24][dt * 4], kSmemStride16H2); volta_mma_pv(o_reg[dt], pf3, vf);
-                    }
+                    fmm_pv_32(kv_smem, pf0, pf1, pf2, pf3, acc);
                     __syncthreads();
 
-                    // Exact Volta HMMA over Top-1 hottest 64-tok page!
-                    const int pg = static_cast<int>(pg_ids[best_p0]);
-                    {
+                    // Exact Volta HMMA over the picked 64-tok pages
+                    for (int sp = 0; sp < kSel; ++sp) {
+                        if (sel[sp] < 0) { break; }
+                        const int pg = static_cast<int>(pg_ids[sel[sp]]);
                         const int plen            = hs->page_len[pg];
                         const std::int32_t* ptoks = hs->page_toks + static_cast<std::int64_t>(pg) * kPageSz;
                         for (int off = 0; off < plen; off += 32) {
@@ -1224,12 +1302,12 @@ gqa16_prefill_fmm2_hmma_kernel(
                                                     kv_head, warp, lane, is_hi, scale_l2,
                                                     full_kv_mode, f_block_table, f_k_f16, f_v_f16,
                                                     f_k_i8, f_v_i8, f_k_scale, f_v_scale, my_m,
-                                                    my_l, o_reg);
+                                                    my_l, acc);
                         }
                     }
                 } else {
                     // GENERAL PATH (> 32 pages or overflow batch > 512 pages)
-                    int best_p0 = -1;
+                    for (int p = 0; p < kSel; ++p) { sel[p] = -1; }
                     if (first_batch) {
                         const float cur_m_lo = __shfl_sync(0xffffffffu, my_m, lane & ~2);
                         const float cur_m_hi = __shfl_sync(0xffffffffu, my_m, (lane & ~2) | 2);
@@ -1261,16 +1339,7 @@ gqa16_prefill_fmm2_hmma_kernel(
                             }
                         }
                         __syncthreads();
-                        if (tid == 0) {
-                            int b0   = 0;
-                            float s0 = -1e30f;
-                            for (int i = 0; i < n_pg; ++i) {
-                                if (c_score[i] > s0) { s0 = c_score[i]; b0 = i; }
-                            }
-                            near_mask[0] = static_cast<std::uint32_t>(b0);
-                        }
-                        __syncthreads();
-                        best_p0 = static_cast<int>(near_mask[0]);
+                        pick_pages(n_pg);
                     }
                     for (int pb = 0; pb < n_pg; pb += 32) {
                         const int pvalid = min(32, n_pg - pb);
@@ -1281,10 +1350,10 @@ gqa16_prefill_fmm2_hmma_kernel(
                         for (int j = 0; j < 4; ++j) {
                             const int il = idx_lo[j], ih = idx_hi[j];
                             const int i0 = pb + cols[j], i1 = i0 + 8, i2 = i0 + 16, i3 = i0 + 24;
-                            const bool f0 = (i0 < n_pg) && (i0 != best_p0);
-                            const bool f1 = (i1 < n_pg) && (i1 != best_p0);
-                            const bool f2 = (i2 < n_pg) && (i2 != best_p0);
-                            const bool f3 = (i3 < n_pg) && (i3 != best_p0);
+                            const bool f0 = (i0 < n_pg) && !picked_page(i0);
+                            const bool f1 = (i1 < n_pg) && !picked_page(i1);
+                            const bool f2 = (i2 < n_pg) && !picked_page(i2);
+                            const bool f3 = (i3 < n_pg) && !picked_page(i3);
                             const float l0 = f0 ? (hs->page_log_len[pg_ids[i0]] * kLog2E) : -1e30f;
                             const float l1 = f1 ? (hs->page_log_len[pg_ids[i1]] * kLog2E) : -1e30f;
                             const float l2 = f2 ? (hs->page_log_len[pg_ids[i2]] * kLog2E) : -1e30f;
@@ -1295,22 +1364,16 @@ gqa16_prefill_fmm2_hmma_kernel(
                             d3[il] = f3 ? (d3[il] + l3) : -1e30f; d3[ih] = f3 ? (d3[ih] + l3) : -1e30f;
                         }
                         half2 pf0[4], pf1[4], pf2[4], pf3[4];
-                        fmm_softmax_update_32(d0, d1, d2, d3, lane, is_hi, my_m, my_l, o_reg, pf0,
+                        fmm_softmax_update_32(d0, d1, d2, d3, lane, is_hi, my_m, my_l, acc, pf0,
                                               pf1, pf2, pf3);
                         load_32_pages_f16_indirect(kv_smem, hs->page_vmean_f16, pg_ids, pb, pvalid);
                         __syncthreads();
-#pragma unroll
-                        for (int dt = 0; dt < 16; ++dt) {
-                            half2 vf[4];
-                            volta_load_v(vf, &kv_smem[0][dt * 4], kSmemStride16H2);  volta_mma_pv(o_reg[dt], pf0, vf);
-                            volta_load_v(vf, &kv_smem[8][dt * 4], kSmemStride16H2);  volta_mma_pv(o_reg[dt], pf1, vf);
-                            volta_load_v(vf, &kv_smem[16][dt * 4], kSmemStride16H2); volta_mma_pv(o_reg[dt], pf2, vf);
-                            volta_load_v(vf, &kv_smem[24][dt * 4], kSmemStride16H2); volta_mma_pv(o_reg[dt], pf3, vf);
-                        }
+                        fmm_pv_32(kv_smem, pf0, pf1, pf2, pf3, acc);
                         __syncthreads();
                     }
-                    if (first_batch && best_p0 >= 0) {
-                        const int pg              = static_cast<int>(pg_ids[best_p0]);
+                    for (int sp = 0; sp < kSel && first_batch; ++sp) {
+                        if (sel[sp] < 0) { break; }
+                        const int pg              = static_cast<int>(pg_ids[sel[sp]]);
                         const int plen            = hs->page_len[pg];
                         const std::int32_t* ptoks = hs->page_toks + static_cast<std::int64_t>(pg) * kPageSz;
                         for (int off = 0; off < plen; off += 32) {
@@ -1325,7 +1388,7 @@ gqa16_prefill_fmm2_hmma_kernel(
                                                     my_max_kv, kv_head, warp, lane, is_hi,
                                                     scale_l2, full_kv_mode, f_block_table, f_k_f16,
                                                     f_v_f16, f_k_i8, f_v_i8, f_k_scale, f_v_scale,
-                                                    my_m, my_l, o_reg);
+                                                    my_m, my_l, acc);
                         }
                     }
                 }
@@ -1334,10 +1397,21 @@ gqa16_prefill_fmm2_hmma_kernel(
         }
     }
 
-    // Finalize gated output!
+    // Normalise in FP32, then to the per-row FP16 layout; finalize gated output!
+    half2 o_reg[16][4];
+    {
+        const float inv  = (my_l > 0.0f) ? __fdividef(1.0f, my_l) : 0.0f;
+        const float i_lo = __shfl_sync(0xffffffffu, inv, lane & ~2);
+        const float i_hi = __shfl_sync(0xffffffffu, inv, (lane & ~2) | 2);
+#pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) { acc.o[dt][idx_lo[c]] *= i_lo; acc.o[dt][idx_hi[c]] *= i_hi; }
+            volta_softmax_to_half2(o_reg[dt], acc.o[dt]);
+        }
+    }
     if (tok < num_tokens) {
         if (kv_head == 0 && qh_local == 0) { inv_sx[tok] = 1.0f; }
-        const float inv_l   = (my_l > 0.0f) ? __fdividef(1.0f, my_l) : 0.0f;
         const auto* gate_h2 = reinterpret_cast<const half2*>(
             qkvg + static_cast<std::int64_t>(tok) * 8704 + 4608 + q_head * kHeadDim);
         auto* out_u4 = reinterpret_cast<uint4*>(
@@ -1352,8 +1426,461 @@ gqa16_prefill_fmm2_hmma_kernel(
             for (int l = 0; l < 4; ++l) {
                 const float2 o = __half22float2(o_reg[dt][l]);
                 const float2 g = __half22float2(gh[l]);
-                oh[l]          = __floats2half2_rn((o.x * inv_l) * fast_sigmoid(g.x),
-                                                   (o.y * inv_l) * fast_sigmoid(g.y));
+                oh[l]          = __floats2half2_rn(o.x * fast_sigmoid(g.x),
+                                                   o.y * fast_sigmoid(g.y));
+            }
+            out_u4[dt] = ov;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2B. Prefill attention over ALL pages of the index: every 64-token page counts through its mean key and value, and
+//     the `top_pages` pages that take the largest share of the block's attention are read exactly instead.
+//     Choosing by the summed share, not by the best single match, is what early layers need: they spread their
+//     attention over very many tokens.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ void fmm_dequant4_i8(std::uint32_t w4, half sc, half2& h0, half2& h1) {
+    const std::uint32_t u  = w4 ^ 0x80808080u;
+    const std::uint32_t lo = __byte_perm(u, 0x64646464u, 0x4140);
+    const std::uint32_t hi = __byte_perm(u, 0x64646464u, 0x4342);
+    const half2 c1152      = __half2half2(__ushort_as_half(0x6480u)); // 1152.0 exact
+    h0 = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&lo), c1152), __half2half2(sc));
+    h1 = __hmul2(__hsub2(*reinterpret_cast<const half2*>(&hi), c1152), __half2half2(sc));
+}
+
+template <bool kSwz = false>
+__device__ __forceinline__ void fmm_store_i8_row(half2 (*smem)[kSmemStride16H2], const uint4& raw, half sc) {
+    const int tid = static_cast<int>(threadIdx.x);
+    auto* dst     = reinterpret_cast<uint4*>(&smem[tid >> 3][(tid & 7) * 8]);
+    uint4 lo, hi;
+    auto* l = reinterpret_cast<half2*>(&lo);
+    auto* h = reinterpret_cast<half2*>(&hi);
+    fmm_dequant4_i8(raw.x, sc, l[0], l[1]); fmm_dequant4_i8(raw.y, sc, l[2], l[3]);
+    fmm_dequant4_i8(raw.z, sc, h[0], h[1]); fmm_dequant4_i8(raw.w, sc, h[2], h[3]);
+    if (kSwz) {
+        volta_store_v_swz(&smem[0][0], kSmemStride16H2, tid >> 3, (tid & 7) * 2, lo);
+        volta_store_v_swz(&smem[0][0], kSmemStride16H2, tid >> 3, (tid & 7) * 2 + 1, hi);
+    } else {
+        dst[0] = lo;
+        dst[1] = hi;
+    }
+}
+
+// One 32-token tile of scattered past tokens on its way from the INT8 cache: a 16-byte load per thread for K and V.
+struct TokTile {
+    uint4 k, v;
+    half ks, vs;
+};
+__device__ __forceinline__ TokTile fmm_fetch_tokens(int phys, int kv_head, const std::int8_t* __restrict__ f_k_i8,
+                                                    const std::int8_t* __restrict__ f_v_i8,
+                                                    const half* __restrict__ f_k_scale,
+                                                    const half* __restrict__ f_v_scale) {
+    TokTile t;
+    t.k  = make_uint4(0u, 0u, 0u, 0u);
+    t.v  = t.k;
+    t.ks = t.vs = __float2half(0.0f);
+    if (phys >= 0) {
+        const int tid            = static_cast<int>(threadIdx.x);
+        const std::int64_t h_idx = static_cast<std::int64_t>(phys) * kKvHeads + kv_head;
+        t.k  = __ldg(reinterpret_cast<const uint4*>(f_k_i8 + h_idx * kHeadDim) + (tid & 7));
+        t.v  = __ldg(reinterpret_cast<const uint4*>(f_v_i8 + h_idx * kHeadDim) + (tid & 7));
+        t.ks = __ldg(f_k_scale + h_idx);
+        t.vs = __ldg(f_v_scale + h_idx);
+    }
+    return t;
+}
+
+// ... and its exact attention.
+__device__ __forceinline__ void fmm_attend_tokens_i8(const half2* __restrict__ my_q,
+                                                     half2 (*kv_smem)[kSmemStride16H2], const TokTile& tile,
+                                                     int tile_valid, int lane, bool is_hi, float scale_l2,
+                                                     float& my_m, float& my_l, FmmAcc& acc) {
+    fmm_store_i8_row(kv_smem, tile.k, tile.ks);
+    __syncthreads();
+
+    float d0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float d1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float d2[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float d3[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+        half2 qf[4], kf[4];
+        volta_load_qp_u4(qf, my_q + dt * 4, kSmemStride16H2);
+        volta_load_k_u4(kf, &kv_smem[0][dt * 4], kSmemStride16H2);  volta_mma_qk(d0, qf, kf);
+        volta_load_k_u4(kf, &kv_smem[8][dt * 4], kSmemStride16H2);  volta_mma_qk(d1, qf, kf);
+        volta_load_k_u4(kf, &kv_smem[16][dt * 4], kSmemStride16H2); volta_mma_qk(d2, qf, kf);
+        volta_load_k_u4(kf, &kv_smem[24][dt * 4], kSmemStride16H2); volta_mma_qk(d3, qf, kf);
+    }
+    const int col_base  = lane & 2;
+    const int cols[4]   = {col_base + 0, col_base + 1, col_base + 4, col_base + 5};
+    const int idx_lo[4] = {0, 1, 4, 5};
+    const int idx_hi[4] = {2, 3, 6, 7};
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const int il = idx_lo[c], ih = idx_hi[c];
+        const bool ok0 = cols[c] < tile_valid, ok1 = 8 + cols[c] < tile_valid;
+        const bool ok2 = 16 + cols[c] < tile_valid, ok3 = 24 + cols[c] < tile_valid;
+        d0[il] = ok0 ? d0[il] * scale_l2 : -1.0e30f; d0[ih] = ok0 ? d0[ih] * scale_l2 : -1.0e30f;
+        d1[il] = ok1 ? d1[il] * scale_l2 : -1.0e30f; d1[ih] = ok1 ? d1[ih] * scale_l2 : -1.0e30f;
+        d2[il] = ok2 ? d2[il] * scale_l2 : -1.0e30f; d2[ih] = ok2 ? d2[ih] * scale_l2 : -1.0e30f;
+        d3[il] = ok3 ? d3[il] * scale_l2 : -1.0e30f; d3[ih] = ok3 ? d3[ih] * scale_l2 : -1.0e30f;
+    }
+    half2 pf0[4], pf1[4], pf2[4], pf3[4];
+    fmm_softmax_update_32(d0, d1, d2, d3, lane, is_hi, my_m, my_l, acc, pf0, pf1, pf2, pf3);
+    __syncthreads();
+    fmm_store_i8_row<true>(kv_smem, tile.v, tile.vs);
+    __syncthreads();
+    fmm_pv_32<true>(kv_smem, pf0, pf1, pf2, pf3, acc);
+    __syncthreads();
+}
+
+constexpr int kTopPagesMax = 1024;
+constexpr int kMassBins    = 512;
+constexpr int kPagesSmemBytes =
+    (256 + 32) * kSmemStride16H2 * static_cast<int>(sizeof(half2)) + 8 * 32 * 4 + kMassBins * 4 +
+    2 * 256 * 4 + kTopPagesMax * 2 + 64;
+
+__global__ void __launch_bounds__(256, 1)
+gqa16_prefill_pages_kernel(
+    const half* __restrict__ q, const half* __restrict__ qkvg,
+    const std::int32_t* __restrict__ positions, int num_tokens, float attn_scale, int full_kv_mode,
+    const std::int32_t* __restrict__ f_block_table, const half* __restrict__ f_k_f16,
+    const half* __restrict__ f_v_f16, const std::int8_t* __restrict__ f_k_i8,
+    const std::int8_t* __restrict__ f_v_i8, const half* __restrict__ f_k_scale,
+    const half* __restrict__ f_v_scale, const half* __restrict__ local_k_planar,
+    const half* __restrict__ local_v_planar, int local_planar_stride,
+    const NopeFmmHeadState* __restrict__ d_heads, int indexed_end, int top_pages, float* __restrict__ g_mass,
+    int mass_stride, half* __restrict__ attn_out,
+    float* __restrict__ inv_sx) {
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    auto (*q_smem)[kSmemStride16H2]  = reinterpret_cast<half2 (*)[kSmemStride16H2]>(smem_raw);
+    auto (*kv_smem)[kSmemStride16H2] = q_smem + 256;
+    auto (*tile_mass)[32]            = reinterpret_cast<float (*)[32]>(kv_smem + 32); // [warp][page]
+    auto* bins                       = reinterpret_cast<std::int32_t*>(tile_mass + 8);
+    auto* above                      = bins + kMassBins; // [256] running counts for the page list
+    auto* at_cut                     = above + 256;      // [256]
+    auto* s_info                     = at_cut + 256;     // [16]
+    auto* pg_ids                     = reinterpret_cast<std::uint16_t*>(s_info + 16);
+
+    const int q_block        = static_cast<int>(blockIdx.x);
+    const int kv_head        = static_cast<int>(blockIdx.y);
+    const NopeFmmHeadState* hs = &d_heads[kv_head];
+    const int warp           = static_cast<int>(threadIdx.x) >> 5; // 0..7
+    const int lane           = static_cast<int>(threadIdx.x) & 31;
+    const int tid            = static_cast<int>(threadIdx.x);
+
+    const int cta_tok0   = q_block * 16;
+    const int cta_tok1   = min(cta_tok0 + 15, num_tokens - 1);
+    const int cta_pos_hi = positions[cta_tok1];
+
+    const int tok_local = lane >> 4;
+    const int qh_local  = lane & 15;
+    const int tok       = cta_tok0 + warp * 2 + tok_local;
+    const int q_head    = kv_head * kGqaGroup + qh_local;
+    const int my_max_kv = (tok < num_tokens) ? positions[tok] : -1;
+
+    // Load q_smem[256][68] via coalesced LDG.128 (256 threads x 16 uint4s = 256 rows x 128 halves)
+    {
+        const int c8   = tid & 15;
+        const int r0   = tid >> 4; // 0..15
+        const uint4 zv = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+        for (int p = 0; p < 16; ++p) {
+            const int r    = r0 + p * 16;
+            const int r_t  = cta_tok0 + (r >> 4);
+            const int r_qh = kv_head * kGqaGroup + (r & 15);
+            uint4 v        = zv;
+            if (r_t < num_tokens) {
+                const auto* src = reinterpret_cast<const uint4*>(
+                    q + (static_cast<std::int64_t>(r_t) * kQHeads + r_qh) * kHeadDim);
+                v = __ldg(src + c8);
+            }
+            *reinterpret_cast<uint4*>(&q_smem[r][c8 * 4]) = v;
+        }
+    }
+    for (int i = tid; i < kMassBins; i += 256) { bins[i] = 0; }
+    __syncthreads();
+
+    FmmAcc acc;
+#pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+#pragma unroll
+        for (int l = 0; l < 8; ++l) { acc.o[dt][l] = 0.0f; }
+    }
+    acc.a_lo = acc.a_hi = 0.0f;
+    float my_m = -1.0e30f;
+    float my_l = 0.0f;
+
+    const int col_base     = lane & 2;
+    const int cols[4]      = {col_base + 0, col_base + 1, col_base + 4, col_base + 5};
+    const int idx_lo[4]    = {0, 1, 4, 5};
+    const int idx_hi[4]    = {2, 3, 6, 7};
+    const bool is_hi       = (lane & 2) != 0;
+    constexpr float kLog2E = 1.4426950408889634f;
+    const float scale_l2   = attn_scale * kLog2E;
+    const half2* my_q      = &q_smem[warp * 32][0];
+
+    // 1. The sink, the most recent text and the current chunk, exactly.
+    for (int base = 0; base < kSink; base += 32) {
+        const int tv = min(32, kSink - base);
+        fmm_attend_planar_tile32(my_q, kv_smem, local_k_planar, local_v_planar, kv_head,
+                                 local_planar_stride, base, base, tv, false, my_max_kv, lane, is_hi,
+                                 scale_l2, my_m, my_l, acc);
+    }
+    const int tail_end = cta_pos_hi + 1;
+    for (int base = indexed_end; base < tail_end; base += 32) {
+        const int tv           = min(32, tail_end - base);
+        const int planar_row   = kSink + (base - indexed_end);
+        const bool need_causal = (base + 31 > positions[cta_tok0]);
+        fmm_attend_planar_tile32(my_q, kv_smem, local_k_planar, local_v_planar, kv_head,
+                                 local_planar_stride, planar_row, base, tv, need_causal, my_max_kv,
+                                 lane, is_hi, scale_l2, my_m, my_l, acc);
+    }
+
+    // 2. Total attention of every row, estimated from the 512 cluster means: the scale for the shares below.
+    const float m0_lo = __shfl_sync(0xffffffffu, my_m, lane & ~2);
+    const float m0_hi = __shfl_sync(0xffffffffu, my_m, (lane & ~2) | 2);
+    float z_lo = 0.0f, z_hi = 0.0f;
+    for (int cb = 0; cb < kM; cb += 32) {
+        float d0[8], d1[8], d2[8], d3[8];
+        compute_32_mu_scores(my_q, kv_smem, hs->mu_f16, cb, scale_l2, d0, d1, d2, d3);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int il = idx_lo[c], ih = idx_hi[c], c0 = cb + cols[c];
+            const float l0 = hs->log_count[c0] * kLog2E, l1 = hs->log_count[c0 + 8] * kLog2E;
+            const float l2 = hs->log_count[c0 + 16] * kLog2E, l3 = hs->log_count[c0 + 24] * kLog2E;
+            if (l0 > -1e20f) { z_lo += exp2f(d0[il] + l0 - m0_lo); z_hi += exp2f(d0[ih] + l0 - m0_hi); }
+            if (l1 > -1e20f) { z_lo += exp2f(d1[il] + l1 - m0_lo); z_hi += exp2f(d1[ih] + l1 - m0_hi); }
+            if (l2 > -1e20f) { z_lo += exp2f(d2[il] + l2 - m0_lo); z_hi += exp2f(d2[ih] + l2 - m0_hi); }
+            if (l3 > -1e20f) { z_lo += exp2f(d3[il] + l3 - m0_lo); z_hi += exp2f(d3[ih] + l3 - m0_hi); }
+        }
+    }
+    z_lo += __shfl_xor_sync(0xffffffffu, z_lo, 2);
+    z_hi += __shfl_xor_sync(0xffffffffu, z_hi, 2);
+    const float l_lo   = __shfl_sync(0xffffffffu, my_l, lane & ~2);
+    const float l_hi   = __shfl_sync(0xffffffffu, my_l, (lane & ~2) | 2);
+    const bool row_ok  = tok < num_tokens;
+    const float inv_lo = __shfl_sync(0xffffffffu, row_ok ? 1.0f : 0.0f, lane & ~2) / fmaxf(z_lo + l_lo, 1e-30f);
+    const float inv_hi = __shfl_sync(0xffffffffu, row_ok ? 1.0f : 0.0f, (lane & ~2) | 2) / fmaxf(z_hi + l_hi, 1e-30f);
+
+    // 3. Every page through its mean, noting the share of attention it takes (summed over the block's 256 rows).
+    const int n_pages = hs->num_pages[0];
+    float* mass       = g_mass + static_cast<std::int64_t>(q_block * 2 + kv_head) * mass_stride;
+    const int own = (lane & 1) * 8 + ((lane >> 2) & 1) * 4 + ((lane >> 3) & 1) * 2 + ((lane >> 4) & 1);
+    const int own_col = (own >> 2) * 8 + cols[own & 3];
+    uint4 kr[2], vr[2];
+    fetch_planar_32(kr, hs->page_mu_f16, 0, 0, 0, min(32, n_pages));
+    for (int pb = 0; pb < n_pages; pb += 32) {
+        const int pvalid = min(32, n_pages - pb);
+        store_planar_32<false>(kv_smem, kr);
+        fetch_planar_32(vr, hs->page_vmean_f16, 0, 0, pb, pvalid);
+        fetch_planar_32(kr, hs->page_mu_f16, 0, 0, pb + 32, min(32, n_pages - pb - 32));
+        __syncthreads();
+        float d0[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        float d1[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        float d2[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        float d3[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            half2 qf[4], kf[4];
+            volta_load_qp_u4(qf, my_q + dt * 4, kSmemStride16H2);
+            volta_load_k_u4(kf, &kv_smem[0][dt * 4], kSmemStride16H2);  volta_mma_qk(d0, qf, kf);
+            volta_load_k_u4(kf, &kv_smem[8][dt * 4], kSmemStride16H2);  volta_mma_qk(d1, qf, kf);
+            volta_load_k_u4(kf, &kv_smem[16][dt * 4], kSmemStride16H2); volta_mma_qk(d2, qf, kf);
+            volta_load_k_u4(kf, &kv_smem[24][dt * 4], kSmemStride16H2); volta_mma_qk(d3, qf, kf);
+        }
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int il = idx_lo[c], ih = idx_hi[c], i0 = pb + cols[c];
+            const bool ok0 = i0 < n_pages, ok1 = i0 + 8 < n_pages, ok2 = i0 + 16 < n_pages, ok3 = i0 + 24 < n_pages;
+            const float l0 = ok0 ? hs->page_log_len[i0] * kLog2E : 0.f, l1 = ok1 ? hs->page_log_len[i0 + 8] * kLog2E : 0.f;
+            const float l2 = ok2 ? hs->page_log_len[i0 + 16] * kLog2E : 0.f, l3 = ok3 ? hs->page_log_len[i0 + 24] * kLog2E : 0.f;
+            d0[il] = ok0 ? d0[il] * scale_l2 + l0 : -1e30f; d0[ih] = ok0 ? d0[ih] * scale_l2 + l0 : -1e30f;
+            d1[il] = ok1 ? d1[il] * scale_l2 + l1 : -1e30f; d1[ih] = ok1 ? d1[ih] * scale_l2 + l1 : -1e30f;
+            d2[il] = ok2 ? d2[il] * scale_l2 + l2 : -1e30f; d2[ih] = ok2 ? d2[ih] * scale_l2 + l2 : -1e30f;
+            d3[il] = ok3 ? d3[il] * scale_l2 + l3 : -1e30f; d3[ih] = ok3 ? d3[ih] * scale_l2 + l3 : -1e30f;
+        }
+        half2 pf0[4], pf1[4], pf2[4], pf3[4];
+        fmm_softmax_update_32(d0, d1, d2, d3, lane, is_hi, my_m, my_l, acc, pf0, pf1, pf2, pf3);
+        // d now holds the weights relative to the running maximum; sum them per page over the warp's 32 rows.
+        const float f_lo = exp2f(__shfl_sync(0xffffffffu, my_m, lane & ~2) - m0_lo) * inv_lo;
+        const float f_hi = exp2f(__shfl_sync(0xffffffffu, my_m, (lane & ~2) | 2) - m0_hi) * inv_hi;
+        float x[16];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            x[c]      = d0[idx_lo[c]] * f_lo + d0[idx_hi[c]] * f_hi;
+            x[4 + c]  = d1[idx_lo[c]] * f_lo + d1[idx_hi[c]] * f_hi;
+            x[8 + c]  = d2[idx_lo[c]] * f_lo + d2[idx_hi[c]] * f_hi;
+            x[12 + c] = d3[idx_lo[c]] * f_lo + d3[idx_hi[c]] * f_hi;
+        }
+        auto fold = [&](int half_n, int bit) { // keep one half, add the partner's copy of it
+            const bool up = (lane & bit) != 0;
+#pragma unroll
+            for (int i = 0; i < half_n; ++i) {
+                const float send = up ? x[i] : x[i + half_n];
+                const float keep = up ? x[i + half_n] : x[i];
+                x[i]             = keep + __shfl_xor_sync(0xffffffffu, send, bit);
+            }
+        };
+        fold(8, 1); fold(4, 4); fold(2, 8); fold(1, 16);
+        tile_mass[warp][own_col] = x[0];
+        __syncthreads();
+        store_planar_32<true>(kv_smem, vr);
+        __syncthreads();
+        if (tid < pvalid) {
+            float t = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) { t += tile_mass[w][tid]; }
+            mass[pb + tid] = t;
+        }
+        fmm_pv_32<true>(kv_smem, pf0, pf1, pf2, pf3, acc);
+        __syncthreads();
+    }
+
+    // 4. The pages with the largest shares: a 512-bin histogram of log2(share) gives the cut, ties go by page number.
+    const int want = min(min(top_pages, kTopPagesMax), n_pages);
+    const int p0   = static_cast<int>(static_cast<std::int64_t>(tid) * n_pages / 256);
+    const int p1   = static_cast<int>(static_cast<std::int64_t>(tid + 1) * n_pages / 256);
+    auto bin_of = [&](int i) {
+        return min(kMassBins - 1, max(0, static_cast<int>((log2f(fmaxf(mass[i], 1e-30f)) + 32.0f) * 12.8f)));
+    };
+    for (int i = p0; i < p1; ++i) { atomicAdd(&bins[bin_of(i)], 1); }
+    __syncthreads();
+    if (tid == 0) {
+        int b = kMassBins - 1, n = 0;
+        while (b > 0 && n + bins[b] <= want) { n += bins[b--]; }
+        s_info[0] = b;
+        s_info[1] = n; // pages in higher bins; the cut bin fills up the rest
+    }
+    __syncthreads();
+    const int cut = s_info[0], n_above = min(s_info[1], want);
+    {
+        int na = 0, nc = 0;
+        for (int i = p0; i < p1; ++i) { const int b = bin_of(i); na += b > cut; nc += b == cut; }
+        above[tid]  = na;
+        at_cut[tid] = nc;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int sa = 0, sc = 0;
+        for (int i = 0; i < 256; ++i) {
+            const int ta = above[i], tc = at_cut[i];
+            above[i] = sa; at_cut[i] = sc;
+            sa += ta; sc += tc;
+        }
+        s_info[2] = min(want, n_above + sc);
+    }
+    __syncthreads();
+    {
+        int ia = above[tid], ic = n_above + at_cut[tid];
+        for (int i = p0; i < p1; ++i) {
+            const int b = bin_of(i);
+            if (b > cut) { if (ia < want) { pg_ids[ia] = static_cast<std::uint16_t>(i); } ++ia; }
+            if (b == cut) { if (ic < want) { pg_ids[ic] = static_cast<std::uint16_t>(i); } ++ic; }
+        }
+    }
+    __syncthreads();
+    const int n_sel = s_info[2];
+
+    // 5. Take the chosen pages' means out again ...
+    for (int lb = 0; lb < n_sel; lb += 32) {
+        const int pvalid = min(32, n_sel - lb);
+        float d0[8], d1[8], d2[8], d3[8];
+        compute_32_page_mu_scores(my_q, kv_smem, hs->page_mu_f16, pg_ids, lb, pvalid, scale_l2, d0, d1, d2, d3);
+        const float m_lo = __shfl_sync(0xffffffffu, my_m, lane & ~2);
+        const float m_hi = __shfl_sync(0xffffffffu, my_m, (lane & ~2) | 2);
+        float r_lo = 0.0f, r_hi = 0.0f;
+        auto neg = [&](float (&d)[8], int c, int i) {
+            const int il = idx_lo[c], ih = idx_hi[c];
+            const bool ok  = i < n_sel;
+            const float ll = ok ? hs->page_log_len[pg_ids[i]] * kLog2E : 0.0f;
+            d[il] = ok ? -fast_ex2(d[il] + ll - m_lo) : 0.0f;
+            d[ih] = ok ? -fast_ex2(d[ih] + ll - m_hi) : 0.0f;
+            r_lo += d[il]; r_hi += d[ih];
+        };
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int i0 = lb + cols[c];
+            neg(d0, c, i0); neg(d1, c, i0 + 8); neg(d2, c, i0 + 16); neg(d3, c, i0 + 24);
+        }
+        r_lo += __shfl_xor_sync(0xffffffffu, r_lo, 2);
+        r_hi += __shfl_xor_sync(0xffffffffu, r_hi, 2);
+        my_l += is_hi ? r_hi : r_lo;
+        half2 pf0[4], pf1[4], pf2[4], pf3[4];
+        volta_softmax_to_half2(pf0, d0); volta_softmax_to_half2(pf1, d1);
+        volta_softmax_to_half2(pf2, d2); volta_softmax_to_half2(pf3, d3);
+        load_32_pages_f16_indirect<true>(kv_smem, hs->page_vmean_f16, pg_ids, lb, pvalid);
+        __syncthreads();
+        acc.a_lo = acc.a_hi = 1.0f;
+        fmm_pv_32<true>(kv_smem, pf0, pf1, pf2, pf3, acc);
+        __syncthreads();
+    }
+    // 6. ... and read their tokens exactly. Finding a token takes three dependent loads (its position, the cache
+    //    page, the row); each runs one tile ahead of the next, so the tensor cores do not wait for them.
+    const int n_tiles = n_sel * 2;
+    auto tile_len = [&](int u) { return (u < n_tiles) ? min(32, max(0, hs->page_len[pg_ids[u >> 1]] - (u & 1) * 32)) : 0; };
+    auto tok_ptr  = [&](int u) { return hs->page_toks + static_cast<std::int64_t>(pg_ids[u >> 1]) * kPageSz + (u & 1) * 32; };
+    if (full_kv_mode == 1) {
+        const int row = tid >> 3;
+        auto get_tok  = [&](int u, int tv) { return (row < tv) ? __ldg(tok_ptr(u) + row) : -1; };
+        auto get_phys = [&](int t) { return (t >= 0) ? resolve_kv_phys_pos(t, f_block_table) : -1; };
+        auto get_kv   = [&](int ph) { return fmm_fetch_tokens(ph, kv_head, f_k_i8, f_v_i8, f_k_scale, f_v_scale); };
+        int len0 = tile_len(0), len1 = tile_len(1), len2 = tile_len(2);
+        TokTile cur = get_kv(get_phys(get_tok(0, len0)));
+        int phys1 = get_phys(get_tok(1, len1)), tok2 = get_tok(2, len2);
+        for (int u = 0; u < n_tiles; ++u) {
+            const TokTile nxt = get_kv(phys1);
+            phys1             = get_phys(tok2);
+            const int len3    = tile_len(u + 3);
+            tok2              = get_tok(u + 3, len3);
+            if (len0 > 0) { fmm_attend_tokens_i8(my_q, kv_smem, cur, len0, lane, is_hi, scale_l2, my_m, my_l, acc); }
+            cur = nxt; len0 = len1; len1 = len2; len2 = len3;
+        }
+    } else {
+        for (int u = 0; u < n_tiles; ++u) {
+            const int tv = tile_len(u);
+            if (tv == 0) { continue; }
+            int pos_arr[4];
+#pragma unroll
+            for (int p = 0; p < 4; ++p) { const int r = warp + p * 8; pos_arr[p] = (r < tv) ? tok_ptr(u)[r] : 0; }
+            fmm_attend_exact_tile32(my_q, kv_smem, pos_arr, tv, false, my_max_kv, kv_head, warp, lane,
+                                    is_hi, scale_l2, full_kv_mode, f_block_table, f_k_f16, f_v_f16,
+                                    f_k_i8, f_v_i8, f_k_scale, f_v_scale, my_m, my_l, acc);
+        }
+    }
+
+    // Normalise in FP32, then to the per-row FP16 layout; finalize gated output!
+    half2 o_reg[16][4];
+    {
+        const float inv  = (my_l > 0.0f) ? __fdividef(1.0f, my_l) : 0.0f;
+        const float i_lo = __shfl_sync(0xffffffffu, inv, lane & ~2);
+        const float i_hi = __shfl_sync(0xffffffffu, inv, (lane & ~2) | 2);
+#pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+#pragma unroll
+            for (int c = 0; c < 4; ++c) { acc.o[dt][idx_lo[c]] *= i_lo; acc.o[dt][idx_hi[c]] *= i_hi; }
+            volta_softmax_to_half2(o_reg[dt], acc.o[dt]);
+        }
+    }
+    if (tok < num_tokens) {
+        if (kv_head == 0 && qh_local == 0) { inv_sx[tok] = 1.0f; }
+        const auto* gate_h2 = reinterpret_cast<const half2*>(
+            qkvg + static_cast<std::int64_t>(tok) * 8704 + 4608 + q_head * kHeadDim);
+        auto* out_u4 = reinterpret_cast<uint4*>(
+            attn_out + (static_cast<std::int64_t>(tok) * kQHeads + q_head) * kHeadDim);
+#pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            const uint4 gv = __ldg(reinterpret_cast<const uint4*>(gate_h2 + dt * 4));
+            const auto* gh = reinterpret_cast<const half2*>(&gv);
+            uint4 ov;
+            auto* oh = reinterpret_cast<half2*>(&ov);
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const float2 o = __half22float2(o_reg[dt][l]);
+                const float2 g = __half22float2(gh[l]);
+                oh[l]          = __floats2half2_rn(o.x * fast_sigmoid(g.x),
+                                                   o.y * fast_sigmoid(g.y));
             }
             out_u4[dt] = ov;
         }
@@ -2115,9 +2642,9 @@ void nope_fmm_ingest_range(cublasHandle_t cublas, NopeFmmLayer& layer, const Ful
                                           CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
             CUDA_CHECK(cudaMemsetAsync(hist, 0, kM * sizeof(std::int32_t), stream));
             fmm_argmax512_hist_kernel<<<count, 32, 0, stream>>>(dots, count, assign, hist);
-            fmm_prefix_sum512_kernel<<<1, 1, 0, stream>>>(hist, offsets, cursors);
+            fmm_prefix_sum512_kernel<<<1, 1, 0, stream>>>(hist, offsets, cursors, hs);
             fmm_scatter_buckets_kernel<<<(count + 255) / 256, 256, 0, stream>>>(
-                assign, pos_begin, count, cursors, bpos);
+                assign, pos_begin, count, offsets, bpos);
         };
 
         if (!layer.seeded) {
@@ -2131,12 +2658,33 @@ void nope_fmm_ingest_range(cublasHandle_t cublas, NopeFmmLayer& layer, const Ful
         }
         assign_and_bucket();
         fmm_commit_clusters_kernel<<<kM, 32, 0, stream>>>(
-            hs, layer.max_pages, h, kv_mode, full_kv.block_table, full_kv.k_f16, full_kv.v_f16,
-            full_kv.k_i8, full_kv.v_i8, full_kv.k_scale, full_kv.v_scale, offsets, bpos);
+            hs, nope_fmm_tuning().var_gain, layer.max_pages, h, kv_mode, full_kv.block_table, full_kv.k_f16, full_kv.v_f16,
+            full_kv.k_i8, full_kv.v_i8, full_kv.k_scale, full_kv.v_scale, offsets, bpos, cursors);
     }
     CUDA_CHECK(cudaGetLastError());
     layer.seeded      = true;
     layer.indexed_end = pos_end;
+}
+
+NopeFmmTuning& nope_fmm_tuning() {
+    static NopeFmmTuning t = [] {
+        NopeFmmTuning v;
+        if (const char* e = std::getenv("NINFER_MUSE_FMM_PAGES")) {
+            v.exact_pages = std::max(1, std::min(8, std::atoi(e)));
+        }
+        if (const char* e = std::getenv("NINFER_MUSE_FMM_PAGE_CUT")) { v.page_cut = static_cast<float>(std::atof(e)); }
+        if (const char* e = std::getenv("NINFER_MUSE_FMM_VAR")) { v.var_gain = static_cast<float>(std::atof(e)); }
+        if (const char* e = std::getenv("NINFER_MUSE_FMM_TOP_PAGES")) {
+            v.top_pages = v.top_pages_late = std::max(0, std::min(1024, std::atoi(e)));
+        }
+        if (const char* e = std::getenv("NINFER_MUSE_FMM_TOP_PAGES_LATE")) { v.top_pages_late = std::max(1, std::min(1024, std::atoi(e))); }
+        if (const char* e = std::getenv("NINFER_MUSE_FMM_EARLY_EXACT")) { v.early_exact = std::max(0, std::atoi(e)); }
+        if (const char* e = std::getenv("NINFER_MUSE_FMM_LOCAL")) {
+            v.local_tail = std::max(512, std::min(16384, std::atoi(e)));
+        }
+        return v;
+    }();
+    return t;
 }
 
 void nope_fmm2_prefill_attention(const half* q, const half* qkvg, const std::int32_t* positions,
@@ -2144,7 +2692,7 @@ void nope_fmm2_prefill_attention(const half* q, const half* qkvg, const std::int
                                  const FullKvLayer& full_kv, const NopeFmmLayer& fmm_layer,
                                  int near_token_budget, int max_near_clusters, half* attn_out,
                                  float* inv_sx, void* workspace, std::size_t workspace_bytes,
-                                 cudaStream_t stream) {
+                                 cudaStream_t stream, int top_pages) {
     static bool s_fmm_carveout = false;
     if (!s_fmm_carveout) {
         cudaFuncSetAttribute(gqa16_prefill_fmm2_hmma_kernel,
@@ -2170,11 +2718,32 @@ void nope_fmm2_prefill_attention(const half* q, const half* qkvg, const std::int
         local_v);
 
     dim3 grid(static_cast<unsigned>((num_tokens + 15) / 16), 2u, 1u);
+    if (top_pages > 0) {
+        static const bool attr = [] {
+            cudaFuncSetAttribute(gqa16_prefill_pages_kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(gqa16_prefill_pages_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kPagesSmemBytes);
+            return true;
+        }();
+        static_cast<void>(attr);
+        const int stride       = (std::min(fmm_layer.max_pages, fmm_layer.indexed_end / kPageSz + kM + 1) + 63) & ~63;
+        const std::size_t need = static_cast<std::size_t>(grid.x) * 2 * static_cast<std::size_t>(stride) * sizeof(float);
+        if (one_plane * 2 + need > workspace_bytes) {
+            throw std::runtime_error("nope_fmm2_prefill_attention: workspace too small for the page shares");
+        }
+        auto* mass = reinterpret_cast<float*>(static_cast<std::uint8_t*>(workspace) + one_plane * 2);
+        gqa16_prefill_pages_kernel<<<grid, 256, kPagesSmemBytes, stream>>>(
+            q, qkvg, positions, num_tokens, attn_scale, kv_mode, full_kv.block_table, full_kv.k_f16,
+            full_kv.v_f16, full_kv.k_i8, full_kv.v_i8, full_kv.k_scale, full_kv.v_scale, local_k, local_v,
+            planar_rows, fmm_layer.d_heads, fmm_layer.indexed_end, top_pages, mass, stride,
+            attn_out, inv_sx);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     gqa16_prefill_fmm2_hmma_kernel<<<grid, 256, kFmmSmemBytes, stream>>>(
         q, qkvg, positions, num_tokens, attn_scale, kv_mode, full_kv.block_table, full_kv.k_f16,
         full_kv.v_f16, full_kv.k_i8, full_kv.v_i8, full_kv.k_scale, full_kv.v_scale, local_k,
         local_v, planar_rows, fmm_layer.d_heads, fmm_layer.indexed_end, near_token_budget,
-        max_near_clusters, attn_out, inv_sx);
+        max_near_clusters, nope_fmm_tuning().exact_pages, nope_fmm_tuning().page_cut, attn_out, inv_sx);
     CUDA_CHECK(cudaGetLastError());
 }
 

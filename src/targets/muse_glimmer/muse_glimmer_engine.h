@@ -260,6 +260,15 @@ public:
     // Sets the full-layer decode page-screening budget (0 = dense) and drops captured graphs.
     void set_decode_page_budget(int pages, float radius_weight = 1.0f);
 
+    // Ridge fill (experimental, prefill() only): see ninfer/ops/muse_ridge.h.
+    void set_fmm(int budget, int pages, float cut, int local_tail, float var_gain = 1.0f);
+    // Lab: full-attention layers that read exactly (bit i = layer 4i + 3).
+    void set_fmm_exact_layers(unsigned mask); // budget 0 = exact attention
+    void ridge_load(const std::string& path);
+    void set_ridge(int split, int tail);
+    void ridge_capture_begin(const std::vector<int>& splits);
+    void ridge_capture_dump(const std::string& path); // writes the sums, then starts over
+
     // Returns true if the DFlash2 drafter was loaded from the artifact.
     bool has_dflash2() const noexcept;
 
