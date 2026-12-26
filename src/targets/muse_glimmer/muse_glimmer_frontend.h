@@ -69,6 +69,7 @@ struct MusePreparedPrompt {
     std::vector<VisionImageInput> images;
     bool starts_in_content = false; // true when prompt ends with `<|start|>assistant to=user<|message|>`
     bool allow_prefix_identity = true;
+    bool has_tools             = false;
     // Tool name -> parameter names declared as `"type": "string"` in the tool's JSONSchema.
     ToolStringParamMap string_params_by_tool;
 };
@@ -115,7 +116,8 @@ private:
 class MuseStreamDecoder {
 public:
     MuseStreamDecoder(const MuseGlimmerFrontend& frontend, bool raw_output,
-                      bool starts_in_content, ToolStringParamMap string_params = {});
+                      bool starts_in_content, ToolStringParamMap string_params = {},
+                      bool enable_content_tool_capture = false);
 
     // Feeds one generated token. Appends any newly ready streaming deltas to `deltas_out`.
     // Returns true if a model EOS/EOT stop token was reached.
@@ -152,10 +154,14 @@ private:
     bool raw_output_ = false;
     State state_     = State::ExpectHeader;
     ToolStringParamMap string_params_;
+    bool enable_content_tool_capture_ = false;
     std::string header_buf_;
     std::string pending_utf8_;
     std::string tool_buf_;
     std::string tool_recipient_; // the `to=` recipient of the tool message being buffered
+    std::string content_tool_buf_;      // ATEM markup emitted inside the content channel
+    bool content_tool_capture_ = false; // capturing content-channel markup from first `<atem:` to drain
+    std::string content_probe_;         // cross-token holdback while scanning for `<atem:`
     bool stopped_by_model_ = false; // the model ended the turn (EOS/EOT), not an output limit or a cancel
     std::string raw_trace_;      // the turn's raw text with special tokens (first 6,000 bytes), logged on an empty turn
     std::string content_;

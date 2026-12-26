@@ -544,7 +544,7 @@ void MuseGlimmerCore::worker_loop() {
                                               : PrefixReusePath::SharedStablePrefix;
                 s.decoder = std::make_unique<MuseStreamDecoder>(
                     frontend, s.req->resolved.output.raw, s.req->prepared.starts_in_content,
-                    s.req->prepared.string_params_by_tool);
+                    s.req->prepared.string_params_by_tool, s.req->prepared.has_tools);
                 const auto seed = s.req->resolved.execution.sampling.seed;
                 s.rng.seed(seed != 0 ? seed : (0x9e3779b97f4a7c15ULL ^ static_cast<std::uint64_t>(sid)));
 
@@ -999,7 +999,7 @@ GenerationResult MuseGlimmerCore::execute_request_single(
                          samp.frequency_penalty == 0.0f);
 
     MuseStreamDecoder decoder(frontend, resolved.output.raw, prepared.starts_in_content,
-                              prepared.string_params_by_tool);
+                              prepared.string_params_by_tool, prepared.has_tools);
     std::vector<OutputDelta> deltas;
     std::unordered_map<TokenId, int> token_counts;
     std::mt19937_64 rng(samp.seed != 0 ? samp.seed : 0x9e3779b97f4a7c15ULL);

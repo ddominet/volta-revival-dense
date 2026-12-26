@@ -327,6 +327,106 @@ int main() {
         }
     }
 
+    // 9. Content-channel ATEM capture (mixed prose + cross-token `<atem:` + fail-closed + non-tool passthrough).
+    {
+        // Mixed prose + ATEM markup in to=user when tools are enabled: prose streams, call extracted, 0 leak.
+        const std::string raw =
+            "<|start|>assistant to=user<|message|>Sending that now.\n"
+            "<atem:function_calls>\n"
+            "<atem:invoke name=\"send_message\">\n"
+            "<atem:parameter name=\"text\">hello</atem:parameter>\n"
+            "</atem:invoke>\n"
+            "</atem:function_calls><|eot|>";
+        MuseStreamDecoder dec(fe, /*raw_output=*/false, /*starts_in_content=*/false, {},
+                              /*enable_content_tool_capture=*/true);
+        std::vector<OutputDelta> deltas;
+        for (TokenId t : fe.encode(raw, true)) {
+            if (dec.push_token(t, deltas)) { break; }
+        }
+        dec.finish(deltas);
+        if (dec.tool_calls().size() != 1 || dec.tool_calls()[0].name != "send_message") {
+            return fail("Content-channel ATEM tool call was not captured");
+        }
+        if (dec.content() != "Sending that now.\n" ||
+            dec.content().find("<atem:") != std::string::npos) {
+            return fail("Content-channel prose mismatch or ATEM leak: " + dec.content());
+        }
+
+        // Fail-closed: unparsable `<atem:` markup in content channel is never leaked to content.
+        const std::string broken =
+            "<|start|>assistant to=user<|message|>Wait... <atem:function_calls><atem:invoke name=\"x\">unclosed<|eot|>";
+        MuseStreamDecoder dec2(fe, false, false, {}, /*enable_content_tool_capture=*/true);
+        deltas.clear();
+        for (TokenId t : fe.encode(broken, true)) {
+            if (dec2.push_token(t, deltas)) { break; }
+        }
+        dec2.finish(deltas);
+        if (dec2.content().find("<atem:") != std::string::npos || dec2.content() != "Wait... ") {
+            return fail("Unparsable content-channel ATEM leaked to user: " + dec2.content());
+        }
+
+        // Non-tool chat (enable_content_tool_capture=false): `<atem:` passes through as prose.
+        MuseStreamDecoder dec3(fe, false, false, {}, /*enable_content_tool_capture=*/false);
+        deltas.clear();
+        for (TokenId t : fe.encode(raw, true)) {
+            if (dec3.push_token(t, deltas)) { break; }
+        }
+        dec3.finish(deltas);
+        if (!dec3.tool_calls().empty() || dec3.content().find("<atem:function_calls>") == std::string::npos) {
+            return fail("Non-tool chat should not swallow <atem: prose");
+        }
+    }
+
+    // 10. Python-call syntax fallback (`func(key=value, ...)`): multiline, quotes, escapes, huge arg, truncation.
+    {
+        const auto calls = decode_turn(
+            fe,
+            "<|start|>assistant to=lookup_records<|message|>"
+            "lookup_records(\n"
+            "    query=\"example, \\\"quoted\\\" query\",\n"
+            "    limit=10,\n"
+            "    active=True,\n"
+            "    tag='single',\n"
+            "    note=None,\n"
+            "    filters=[\"a\", \"b\"],\n"
+            ")<|eot|>");
+        if (calls.size() != 1 || calls[0].name != "lookup_records") {
+            return fail("Python-call syntax tool call did not parse");
+        }
+        const Json args = Json::parse(calls[0].arguments_json);
+        if (args["query"] != "example, \"quoted\" query" || args["limit"] != 10 ||
+            args["active"] != true || args["tag"] != "single" || !args["note"].is_null() ||
+            args["filters"].size() != 2) {
+            return fail("Python-call arguments mismatch: " + calls[0].arguments_json);
+        }
+
+        // `to=tool` adopts function name from Python call body.
+        const auto calls_to_tool = decode_turn(
+            fe,
+            "<|start|>assistant to=tool<|message|>lookup_records(query='abc', limit=3)<|eot|>");
+        if (calls_to_tool.size() != 1 || calls_to_tool[0].name != "lookup_records") {
+            return fail("Python-call to=tool did not adopt function name");
+        }
+
+        // Huge 60,000-char Python-call argument must not stack-overflow.
+        const std::string huge(60000, 'y');
+        const auto calls_huge = decode_turn(
+            fe,
+            "<|start|>assistant to=write_file<|message|>write_file(content=\"" + huge + "\")<|eot|>");
+        if (calls_huge.size() != 1 ||
+            Json::parse(calls_huge[0].arguments_json)["content"].get<std::string>() != huge) {
+            return fail("60,000-char Python-call argument failed");
+        }
+
+        // Truncated Python-call (no <|eot|>) must NOT be emitted.
+        const auto cut_py = decode_turn(
+            fe,
+            "<|start|>assistant to=lookup_records<|message|>lookup_records(query=\"hi\", limit=10)");
+        if (!cut_py.empty()) {
+            return fail("Truncated Python-call without EOT should not be emitted");
+        }
+    }
+
     std::cout << "muse_glimmer frontend tests passed\n";
     return 0;
 }

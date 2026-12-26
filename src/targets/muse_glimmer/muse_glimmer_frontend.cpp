@@ -1026,6 +1026,7 @@ MusePreparedPrompt MuseGlimmerFrontend::prepare(const PromptInput& input) const 
     if (!instructions.empty()) { sys_parts.push_back(instructions); }
 
     std::vector<std::string> tool_names;
+    out.has_tools = !input.options.tool_jsons.empty();
     if (!input.options.tool_jsons.empty()) {
         sys_parts.push_back(
             render_tool_defs(input.options.tool_jsons, tool_names, out.string_params_by_tool));
@@ -1182,11 +1183,137 @@ ModelSamplingDefaults MuseGlimmerFrontend::sampling_defaults() noexcept {
 // ---------------------------------------------------------------------------
 // Streaming Channel & ATEM Tool-Call Decoder
 // ---------------------------------------------------------------------------
+// Linear, stack-safe parser for Python-style tool calls: `func_name(key=value, ...)`.
+// Handles single/double-quoted strings with backslash escapes, nested brackets, trailing commas,
+// Python True/False/None literals, and schema-aware string parameters.
+bool parse_python_call(std::string_view body, const std::string& recipient,
+                       const ToolStringParamMap& string_params, std::string& py_name_out,
+                       OrderedJson& args_out) {
+    auto trim_sv = [](std::string_view sv) -> std::string_view {
+        std::size_t b = 0;
+        while (b < sv.size() && is_ascii_space(sv[b])) { ++b; }
+        std::size_t e = sv.size();
+        while (e > b && is_ascii_space(sv[e - 1])) { --e; }
+        return sv.substr(b, e - b);
+    };
+
+    body = trim_sv(body);
+    if (body.empty() || body.back() != ')') { return false; }
+
+    std::size_t i = 0;
+    const char c0 = body[0];
+    if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_')) { return false; }
+    ++i;
+    while (i < body.size() && (is_ident_char(body[i]) || body[i] == '.')) { ++i; }
+    std::string py_name(body.substr(0, i));
+    if (py_name.rfind("functions.", 0) == 0) { py_name = py_name.substr(10); }
+    if (py_name.empty()) { return false; }
+
+    while (i < body.size() && is_ascii_space(body[i])) { ++i; }
+    if (i >= body.size() || body[i] != '(') { return false; }
+
+    const std::string_view argstr = body.substr(i + 1, body.size() - 1 - (i + 1));
+    std::vector<std::string_view> parts;
+    int depth           = 0;
+    bool in_q           = false;
+    char qc             = 0;
+    bool escaped        = false;
+    std::size_t seg_pos = 0;
+    for (std::size_t p = 0; p < argstr.size(); ++p) {
+        const char ch = argstr[p];
+        if (in_q) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch == '\\') {
+                escaped = true;
+            } else if (ch == qc) {
+                in_q = false;
+            }
+            continue;
+        }
+        if (ch == '"' || ch == '\'') {
+            in_q = true;
+            qc   = ch;
+            continue;
+        }
+        if (ch == '(' || ch == '[' || ch == '{') {
+            ++depth;
+            continue;
+        }
+        if (ch == ')' || ch == ']' || ch == '}') {
+            if (depth == 0) { return false; }
+            --depth;
+            continue;
+        }
+        if (ch == ',' && depth == 0) {
+            parts.push_back(argstr.substr(seg_pos, p - seg_pos));
+            seg_pos = p + 1;
+        }
+    }
+    if (in_q || depth != 0) { return false; }
+    parts.push_back(argstr.substr(seg_pos));
+
+    const std::string eff_name =
+        (!recipient.empty() && recipient != "tool") ? recipient : py_name;
+    OrderedJson py = OrderedJson::object();
+    for (std::string_view part : parts) {
+        part = trim_sv(part);
+        if (part.empty()) { continue; } // trailing comma or empty ()
+        const char k0 = part[0];
+        if (!((k0 >= 'A' && k0 <= 'Z') || (k0 >= 'a' && k0 <= 'z') || k0 == '_')) { return false; }
+        std::size_t kp = 1;
+        while (kp < part.size() && is_ident_char(part[kp])) { ++kp; }
+        const std::string key(part.substr(0, kp));
+        while (kp < part.size() && is_ascii_space(part[kp])) { ++kp; }
+        if (kp >= part.size() || part[kp] != '=') { return false; }
+        const std::string_view val = trim_sv(part.substr(kp + 1));
+        if (val.empty()) { return false; }
+
+        if (val.size() >= 2 && val.front() == '\'' && val.back() == '\'') {
+            std::string unquoted;
+            unquoted.reserve(val.size() - 2);
+            for (std::size_t s = 1; s + 1 < val.size(); ++s) {
+                if (val[s] == '\\' && s + 2 < val.size()) {
+                    const char esc = val[++s];
+                    if (esc == 'n') unquoted.push_back('\n');
+                    else if (esc == 'r') unquoted.push_back('\r');
+                    else if (esc == 't') unquoted.push_back('\t');
+                    else unquoted.push_back(esc);
+                } else {
+                    unquoted.push_back(val[s]);
+                }
+            }
+            py[key] = std::move(unquoted);
+        } else if (val.size() >= 2 && val.front() == '"' && val.back() == '"') {
+            const OrderedJson parsed = OrderedJson::parse(val, nullptr, false);
+            py[key]                  = parsed.is_discarded()
+                                           ? OrderedJson(std::string(val.substr(1, val.size() - 2)))
+                                           : parsed;
+        } else if (is_string_param(string_params, eff_name, key)) {
+            py[key] = std::string(val);
+        } else if (val == "True") {
+            py[key] = true;
+        } else if (val == "False") {
+            py[key] = false;
+        } else if (val == "None") {
+            py[key] = nullptr;
+        } else {
+            py[key] = parse_atem_value(val, string_params, eff_name, key);
+        }
+    }
+
+    py_name_out = std::move(py_name);
+    args_out    = std::move(py);
+    return true;
+}
+
 MuseStreamDecoder::MuseStreamDecoder(const MuseGlimmerFrontend& frontend, bool raw_output,
-                                     bool starts_in_content, ToolStringParamMap string_params)
+                                     bool starts_in_content, ToolStringParamMap string_params,
+                                     bool enable_content_tool_capture)
     : frontend_(frontend), raw_output_(raw_output),
       state_(starts_in_content ? State::InContent : State::ExpectHeader),
-      string_params_(std::move(string_params)) {}
+      string_params_(std::move(string_params)),
+      enable_content_tool_capture_(enable_content_tool_capture) {}
 
 void MuseStreamDecoder::emit_utf8_safe(OutputChannel ch, std::string_view raw_bytes,
                                        std::vector<OutputDelta>& deltas_out) {
@@ -1221,7 +1348,17 @@ void MuseStreamDecoder::flush_utf8_pending(OutputChannel ch,
 }
 
 void MuseStreamDecoder::parse_atem_buffer(bool message_complete) {
-    if (tool_buf_.empty()) { return; }
+    if (tool_buf_.empty() && content_tool_capture_ && !content_tool_buf_.empty()) {
+        // Markup captured from the content channel drains through this same parser; clear any
+        // stale tool_recipient_ from an earlier message in the same turn.
+        tool_buf_.swap(content_tool_buf_);
+        tool_recipient_.clear();
+    }
+    if (tool_buf_.empty()) {
+        content_tool_capture_ = false;
+        content_tool_buf_.clear();
+        return;
+    }
     const std::size_t calls_before = tool_calls_.size();
     std::string recipient          = tool_recipient_;
     if (recipient.rfind("functions.", 0) == 0) { recipient = recipient.substr(10); }
@@ -1345,6 +1482,15 @@ void MuseStreamDecoder::parse_atem_buffer(bool message_complete) {
             }
             if (all_lines && !kv.empty()) { args = std::move(kv); }
         }
+        if (message_complete && args.is_discarded() && !body.empty()) {
+            // Python-style call syntax: `func_name(key=value, ...)` (linear plain-string scan).
+            std::string py_name;
+            OrderedJson py_args;
+            if (parse_python_call(body, name, string_params_, py_name, py_args)) {
+                if (name.empty() || name == "tool") { name = std::move(py_name); }
+                if (!name.empty() && name != "tool") { args = std::move(py_args); }
+            }
+        }
         if (!args.is_discarded() && args.is_object() && args.size() == 2 &&
             args.contains("name") && args["name"].is_string()) {
             // Safety net: unwrap `{"name": "<tool>", "parameters"|"arguments": {...}}` when the
@@ -1374,6 +1520,8 @@ void MuseStreamDecoder::parse_atem_buffer(bool message_complete) {
         }
     }
     tool_buf_.clear();
+    content_tool_capture_ = false;
+    content_tool_buf_.clear();
 }
 
 bool MuseStreamDecoder::push_token(TokenId tok, std::vector<OutputDelta>& deltas_out) {
@@ -1392,7 +1540,16 @@ bool MuseStreamDecoder::push_token(TokenId tok, std::vector<OutputDelta>& deltas
         if (state_ == State::InReasoning) {
             flush_utf8_pending(OutputChannel::Reasoning, deltas_out);
         } else if (state_ == State::InContent) {
-            flush_utf8_pending(OutputChannel::Content, deltas_out);
+            if (content_tool_capture_) {
+                flush_utf8_pending(OutputChannel::Content, deltas_out);
+                parse_atem_buffer(/*message_complete=*/true);
+            } else {
+                if (!content_probe_.empty()) {
+                    emit_utf8_safe(OutputChannel::Content, content_probe_, deltas_out);
+                    content_probe_.clear();
+                }
+                flush_utf8_pending(OutputChannel::Content, deltas_out);
+            }
         } else if (state_ == State::InToolCall) {
             parse_atem_buffer(/*message_complete=*/true);
         }
@@ -1449,7 +1606,43 @@ bool MuseStreamDecoder::push_token(TokenId tok, std::vector<OutputDelta>& deltas
         emit_utf8_safe(OutputChannel::Reasoning, bytes, deltas_out);
         break;
     case State::InContent:
-        emit_utf8_safe(OutputChannel::Content, bytes, deltas_out);
+        if (!enable_content_tool_capture_) {
+            emit_utf8_safe(OutputChannel::Content, bytes, deltas_out);
+            break;
+        }
+        if (content_tool_capture_) {
+            content_tool_buf_ += bytes;
+            break;
+        }
+        // Hold back up to 5 bytes that could begin "<atem:" across token boundaries; from the
+        // marker onward, capture unconditionally until message/turn end.
+        content_probe_ += bytes;
+        if (const auto pos = content_probe_.find("<atem:"); pos != std::string::npos) {
+            if (pos > 0) {
+                emit_utf8_safe(OutputChannel::Content,
+                               std::string_view(content_probe_).substr(0, pos), deltas_out);
+            }
+            content_tool_capture_ = true;
+            content_tool_buf_ += content_probe_.substr(pos);
+            content_probe_.clear();
+        } else {
+            static constexpr std::string_view kMarker = "<atem:";
+            const std::size_t limit = std::min(kMarker.size() - 1, content_probe_.size());
+            std::size_t hold        = 0;
+            for (std::size_t len = limit; len >= 1; --len) {
+                if (content_probe_.compare(content_probe_.size() - len, len, kMarker.data(), len) ==
+                    0) {
+                    hold = len;
+                    break;
+                }
+            }
+            const std::size_t keep = content_probe_.size() - hold;
+            if (keep > 0) {
+                emit_utf8_safe(OutputChannel::Content,
+                               std::string_view(content_probe_).substr(0, keep), deltas_out);
+                content_probe_.erase(0, keep);
+            }
+        }
         break;
     case State::InToolCall:
         tool_buf_ += bytes;
@@ -1462,7 +1655,17 @@ void MuseStreamDecoder::finish(std::vector<OutputDelta>& deltas_out) {
     if (state_ == State::InReasoning) {
         flush_utf8_pending(OutputChannel::Reasoning, deltas_out);
     } else if (state_ == State::InContent) {
-        flush_utf8_pending(OutputChannel::Content, deltas_out);
+        if (content_tool_capture_) {
+            // Flush any prose emitted before `<atem:`, then drain captured markup (fail-closed).
+            flush_utf8_pending(OutputChannel::Content, deltas_out);
+            parse_atem_buffer(/*message_complete=*/stopped_by_model_);
+        } else {
+            if (!content_probe_.empty()) {
+                emit_utf8_safe(OutputChannel::Content, content_probe_, deltas_out);
+                content_probe_.clear();
+            }
+            flush_utf8_pending(OutputChannel::Content, deltas_out);
+        }
     } else if (state_ == State::InToolCall) {
         parse_atem_buffer(/*message_complete=*/stopped_by_model_);
     }
