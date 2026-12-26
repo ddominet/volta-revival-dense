@@ -84,6 +84,17 @@ struct RunnerOptions {
     int cuda_core_pct                       = 0;     // For mode 5: >0 FP32 CUDA-core %, <0 FP16x2 CUDA-core %
     bool enable_dual_stream_prefill         = false; // Serial 4-warp dequant avoids L2 thrash on GV100
     std::size_t prefix_cache_vram_mb        = 6144;  // Multi-slot in-VRAM prefix KV cache budget (0 = live-only)
+    std::size_t media_cache_bytes           = 1024ULL * 1024ULL * 1024ULL; // Host-RAM LRU budget for encoded images (0 = disabled)
+};
+
+struct VisionCacheStats {
+    std::size_t capacity_bytes    = 0;
+    std::size_t retained_bytes    = 0;
+    std::size_t entries           = 0;
+    std::uint64_t hits            = 0;
+    std::uint64_t misses          = 0;
+    std::uint64_t evictions       = 0;
+    std::uint64_t oversize_bypass = 0;
 };
 
 struct PrefixCacheStats {
@@ -240,6 +251,7 @@ public:
 
     // Returns true if the 50-layer Muse-Glimmer Vision Tower was loaded from the artifact.
     bool has_vision() const noexcept;
+    VisionCacheStats vision_cache_stats() const noexcept;
 
     // Explicitly saves the current live KV + DFlash2 state into the VRAM prefix checkpoint pool.
     void save_prefix_checkpoint();
@@ -330,9 +342,11 @@ public:
                         BatchSlotInfo& info_out);
 
     // Prefills up to `max_chunk_tokens` of `slot_id`'s remaining uncached prompt.
+    // If an uncached image is needed for the next chunk, encodes ONE image into host RAM (setting
+    // `*vision_ms_out` when non-null) and returns false so other sessions can decode in between.
     // Returns true once the slot's full prompt is prefilled (setting `next_token_out` to greedy argmax).
     bool batch_prefill_chunk(int slot_id, int max_chunk_tokens, std::int32_t& next_token_out,
-                             bool commit_prompt_prefix = true);
+                             bool commit_prompt_prefix = true, double* vision_ms_out = nullptr);
 
     // Returns FP32 softcapped logits [202048] for the last prefilled token of `slot_id`.
     std::vector<float> batch_slot_last_logits(int slot_id);

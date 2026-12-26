@@ -12,20 +12,21 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <regex>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ninfer::targets::muse_glimmer {
 namespace {
 
-using Json    = nlohmann::json;
-namespace uni = ninfer::text::unicode_internal;
+using Json        = nlohmann::json;
+using OrderedJson = nlohmann::ordered_json;
+namespace uni     = ninfer::text::unicode_internal;
 
 // GPT-2 ByteLevel bijection: raw byte 0..255 <-> Unicode codepoint.
 struct ByteLevelTables {
@@ -453,7 +454,7 @@ std::string render_parts(const std::vector<MessagePart>& parts,
 std::string render_atem_tool_call(const ToolCall& tc) {
     std::string out = "<atem:function_calls>\n<atem:invoke name=\"" + escape_attr(tc.name) + "\">\n";
     try {
-        auto j = Json::parse(tc.arguments_json.empty() ? "{}" : tc.arguments_json);
+        auto j = OrderedJson::parse(tc.arguments_json.empty() ? "{}" : tc.arguments_json);
         if (j.is_object()) {
             for (const auto& [k, v] : j.items()) {
                 out += "<atem:parameter name=\"" + escape_attr(k) + "\">";
@@ -474,32 +475,307 @@ std::string render_atem_tool_call(const ToolCall& tc) {
     return out;
 }
 
+void collect_string_params(const std::string& fn_name, const OrderedJson& params,
+                           ToolStringParamMap& out) {
+    if (fn_name.empty() || !params.is_object() || !params.contains("properties") ||
+        !params["properties"].is_object()) {
+        return;
+    }
+    auto& set = out[fn_name];
+    for (const auto& [k, prop] : params["properties"].items()) {
+        if (!prop.is_object() || !prop.contains("type")) { continue; }
+        const auto& t = prop["type"];
+        if (t.is_string() && t.get<std::string>() == "string") {
+            set.insert(k);
+        }
+    }
+}
+
 std::string render_tool_defs(const std::vector<std::string>& tool_jsons,
-                             std::vector<std::string>& tool_names_out) {
+                             std::vector<std::string>& tool_names_out,
+                             ToolStringParamMap& string_params_out) {
+    // Matches Meta's official Muse-Glimmer-1.5-30B chat_template.jinja word for word.
     std::string out =
-        "You have access to the following tools. Call a tool using ATEM XML format:\n";
+        "In this environment you have access to a set of tools you can use to answer the user's "
+        "question.\n\n"
+        "You can invoke a function by writing a \"<atem:function_calls>\" block like the "
+        "following:\n"
+        "<atem:function_calls>\n"
+        "<atem:invoke name=\"$FUNCTION_NAME\">\n"
+        "<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n"
+        "...\n"
+        "</atem:invoke>\n"
+        "</atem:function_calls>\n\n"
+        "String and scalar parameters should be specified as is, while lists and objects should "
+        "use JSON format. Note that spaces for string values are not stripped. The output is not "
+        "expected to be valid XML and is parsed with regular expressions.\n"
+        "Here are the functions available in JSONSchema format:\n";
+
+    std::string meta;
+    std::string schemas;
+    bool has_loose = false;
+
+    auto append_fn = [&](const std::string& name, const OrderedJson& fn) {
+        std::string desc;
+        if (fn.contains("description") && fn["description"].is_string()) {
+            desc = fn["description"].get<std::string>();
+        }
+        OrderedJson params =
+            (fn.contains("parameters") && fn["parameters"].is_object()) ? fn["parameters"]
+                                                                        : OrderedJson::object();
+        collect_string_params(name, params, string_params_out);
+        std::string p_str;
+        if (params.is_object() && params.empty()) {
+            p_str = "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}";
+        } else if (params.is_object() && !params.contains("additionalProperties")) {
+            params["additionalProperties"] = false;
+            p_str                          = params.dump();
+        } else {
+            p_str = params.dump();
+        }
+        schemas += "\n{\"name\": " + escape_text(OrderedJson(name).dump()) + ", \"description\": " +
+                   escape_text(OrderedJson(desc).dump()) + ", \"parameters\": " +
+                   escape_text(p_str) + "}";
+    };
+
     for (const auto& raw : tool_jsons) {
         try {
-            auto j   = Json::parse(raw);
-            auto fn  = (j.contains("function") && j["function"].is_object()) ? j["function"] : j;
-            std::string name = fn.value("name", "");
-            std::string desc = fn.value("description", "");
-            if (!name.empty()) { tool_names_out.push_back(name); }
-            Json params = fn.contains("parameters") ? fn["parameters"] : Json::object();
-            if (params.is_object() && params.empty()) {
-                params = Json{{"type", "object"}, {"properties", Json::object()},
-                              {"additionalProperties", false}};
-            } else if (params.is_object() && !params.contains("additionalProperties")) {
-                params["additionalProperties"] = false;
+            auto j = OrderedJson::parse(raw);
+            if (j.is_object() && j.contains("type") && j["type"].is_string() &&
+                j["type"].get<std::string>() == "namespace") {
+                const std::string ns_name =
+                    (j.contains("name") && j["name"].is_string()) ? j["name"].get<std::string>() : "";
+                const std::string ns_desc = (j.contains("description") && j["description"].is_string())
+                                                ? j["description"].get<std::string>()
+                                                : "";
+                meta += "\n{\"name\": " + escape_text(OrderedJson(ns_name).dump()) +
+                        ", \"description\": " + escape_text(OrderedJson(ns_desc).dump()) + "}";
+                if (!ns_name.empty()) { tool_names_out.push_back(ns_name + ".*"); }
+                if (j.contains("tools") && j["tools"].is_array()) {
+                    for (const auto& m : j["tools"]) {
+                        const auto& mfn =
+                            (m.is_object() && m.contains("function") && m["function"].is_object())
+                                ? m["function"]
+                                : m;
+                        const std::string mname =
+                            (mfn.is_object() && mfn.contains("name") && mfn["name"].is_string())
+                                ? mfn["name"].get<std::string>()
+                                : "";
+                        append_fn(ns_name + "." + mname, mfn);
+                    }
+                }
+            } else {
+                const auto& fn =
+                    (j.is_object() && j.contains("function") && j["function"].is_object()) ? j["function"]
+                                                                                           : j;
+                const std::string name =
+                    (fn.is_object() && fn.contains("name") && fn["name"].is_string())
+                        ? fn["name"].get<std::string>()
+                        : "";
+                if (!name.empty()) { tool_names_out.push_back(name); }
+                if (!has_loose) {
+                    meta += "\n{\"name\": \"\", \"description\": \"\"}";
+                    has_loose = true;
+                }
+                append_fn(name, fn);
             }
-            out += "\n{\"name\": " + Json(name).dump() + ", \"description\": " +
-                   escape_text(Json(desc).dump()) + ", \"parameters\": " +
-                   escape_text(params.dump()) + "}";
         } catch (...) {
-            out += "\n" + escape_text(raw);
+            schemas += "\n" + escape_text(raw);
+        }
+    }
+    out += "// Tool metadata" + meta + "\n// Function schemas" + schemas;
+    out +=
+        "\n\nHere are examples of how to call functions in the tool set. To make parallel tool "
+        "calls, emit each call as its own message (one tool call per message) in consecutive "
+        "messages, as shown below:\n"
+        "(If the tool namespace is not specified, invoke the function directly as "
+        "`example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n"
+        "to=example_tool_name_1.example_function_name_1\n\n"
+        "<atem:function_calls>\n"
+        "<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n"
+        "<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n"
+        "</atem:invoke>\n"
+        "</atem:function_calls>\n\n"
+        "to=example_tool_name_2.example_function_name_2\n\n"
+        "<atem:function_calls>\n"
+        "<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n"
+        "<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\n"
+        "that can span\n"
+        "\"multiple\" lines\n"
+        "</atem:parameter>\n"
+        "<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n"
+        "</atem:invoke>\n"
+        "</atem:function_calls>\n\n"
+        "Tool Use Constraints:\n"
+        "You can only invoke one tool call in a single message. To invoke multiple tools in "
+        "parallel, emit them across separate messages in the same assistant turn, one per message.";
+    return out;
+}
+
+// Replace invalid or truncated UTF-8 byte sequences with U+FFFD so JSON serialization never throws.
+std::string sanitize_utf8(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    std::size_t i       = 0;
+    const std::size_t n = s.size();
+    while (i < n) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80u) {
+            out.push_back(static_cast<char>(c));
+            ++i;
+            continue;
+        }
+        std::size_t len      = 0;
+        std::uint32_t cp     = 0;
+        std::uint32_t min_cp = 0;
+        if ((c & 0xE0u) == 0xC0u) {
+            len    = 2;
+            cp     = c & 0x1Fu;
+            min_cp = 0x80u;
+        } else if ((c & 0xF0u) == 0xE0u) {
+            len    = 3;
+            cp     = c & 0x0Fu;
+            min_cp = 0x800u;
+        } else if ((c & 0xF8u) == 0xF0u) {
+            len    = 4;
+            cp     = c & 0x07u;
+            min_cp = 0x10000u;
+        }
+        bool ok = (len >= 2 && i + len <= n);
+        if (ok) {
+            for (std::size_t k = 1; k < len; ++k) {
+                const unsigned char cc = static_cast<unsigned char>(s[i + k]);
+                if ((cc & 0xC0u) != 0x80u) {
+                    ok = false;
+                    break;
+                }
+                cp = (cp << 6u) | (cc & 0x3Fu);
+            }
+            if (ok && (cp < min_cp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu))) {
+                ok = false;
+            }
+        }
+        if (ok) {
+            out.append(s.data() + i, len);
+            i += len;
+        } else {
+            out.append("\xEF\xBF\xBD", 3);
+            ++i;
         }
     }
     return out;
+}
+
+std::string dump_json_utf8_safe(const OrderedJson& j) {
+    return j.dump(-1, ' ', false, OrderedJson::error_handler_t::replace);
+}
+
+bool is_ascii_space(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
+}
+
+bool is_ident_char(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+           c == '_' || c == '-';
+}
+
+// Plain-string equivalent of `name\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))`.
+std::string extract_name_attr(std::string_view attrs) {
+    std::size_t pos = 0;
+    while (pos + 4 <= attrs.size()) {
+        const std::size_t hit = attrs.find("name", pos);
+        if (hit == std::string_view::npos) { return {}; }
+        if (hit > 0 && is_ident_char(attrs[hit - 1])) {
+            pos = hit + 4;
+            continue;
+        }
+        std::size_t p = hit + 4;
+        while (p < attrs.size() && is_ascii_space(attrs[p])) { ++p; }
+        if (p >= attrs.size() || attrs[p] != '=') {
+            pos = hit + 4;
+            continue;
+        }
+        ++p;
+        while (p < attrs.size() && is_ascii_space(attrs[p])) { ++p; }
+        if (p >= attrs.size()) { return {}; }
+        if (attrs[p] == '"' || attrs[p] == '\'') {
+            const char q       = attrs[p++];
+            const std::size_t e = attrs.find(q, p);
+            if (e == std::string_view::npos) { return {}; }
+            return std::string(attrs.substr(p, e - p));
+        }
+        const std::size_t start = p;
+        while (p < attrs.size() && !is_ascii_space(attrs[p]) && attrs[p] != '>') { ++p; }
+        return std::string(attrs.substr(start, p - start));
+    }
+    return {};
+}
+
+// Find `</(?:atem:)?<tag>\s*>` starting at `from`. Returns {close_start, pos_after_gt} or {npos, npos}.
+std::pair<std::size_t, std::size_t> find_closing_tag(std::string_view s, std::size_t from,
+                                                     std::string_view tag) {
+    std::size_t pos = from;
+    while (pos < s.size()) {
+        const std::size_t lt = s.find("</", pos);
+        if (lt == std::string_view::npos) { return {std::string_view::npos, std::string_view::npos}; }
+        std::size_t p = lt + 2;
+        if (s.substr(p, 5) == "atem:") { p += 5; }
+        if (p + tag.size() <= s.size() && s.substr(p, tag.size()) == tag) {
+            p += tag.size();
+            while (p < s.size() && is_ascii_space(s[p])) { ++p; }
+            if (p < s.size() && s[p] == '>') { return {lt, p + 1}; }
+        }
+        pos = lt + 2;
+    }
+    return {std::string_view::npos, std::string_view::npos};
+}
+
+bool is_string_param(const ToolStringParamMap& map, const std::string& fn_name,
+                     const std::string& key) {
+    if (map.empty() || fn_name.empty()) { return false; }
+    auto it = map.find(fn_name);
+    if (it != map.end() && it->second.count(key) > 0) { return true; }
+    return false;
+}
+
+OrderedJson parse_atem_value(std::string_view val, const ToolStringParamMap& string_params,
+                             const std::string& fn_name, const std::string& key) {
+    if (is_string_param(string_params, fn_name, key)) { return OrderedJson(std::string(val)); }
+    const OrderedJson parsed = OrderedJson::parse(val, nullptr, false);
+    if (!parsed.is_discarded()) { return parsed; }
+    return OrderedJson(std::string(val));
+}
+
+// Linear, stack-safe parser for `<(?:atem:)?parameter\b([^>]*)>(.*?)</(?:atem:)?parameter\s*>`.
+OrderedJson parse_atem_params(std::string_view body, const std::string& fn_name,
+                              const ToolStringParamMap& string_params) {
+    OrderedJson args_obj = OrderedJson::object();
+    std::size_t pos      = 0;
+    while (pos < body.size()) {
+        const std::size_t lt = body.find('<', pos);
+        if (lt == std::string_view::npos) { break; }
+        std::size_t p = lt + 1;
+        if (body.substr(p, 5) == "atem:") { p += 5; }
+        constexpr std::string_view kParam = "parameter";
+        if (p + kParam.size() <= body.size() && body.substr(p, kParam.size()) == kParam) {
+            const std::size_t after = p + kParam.size();
+            if (after < body.size() && (body[after] == '>' || is_ascii_space(body[after]))) {
+                const std::size_t gt = body.find('>', after);
+                if (gt == std::string_view::npos) { break; }
+                const auto [close_start, close_end] = find_closing_tag(body, gt + 1, kParam);
+                if (close_start == std::string_view::npos) { break; }
+                const std::string key = extract_name_attr(body.substr(after, gt - after));
+                if (!key.empty()) {
+                    const std::string_view val = body.substr(gt + 1, close_start - (gt + 1));
+                    args_obj[key] = parse_atem_value(val, string_params, fn_name, key);
+                }
+                pos = close_end;
+                continue;
+            }
+        }
+        pos = lt + 1;
+    }
+    return args_obj;
 }
 
 // Check trailing incomplete UTF-8 sequence length (0..3 bytes).
@@ -737,10 +1013,12 @@ MusePreparedPrompt MuseGlimmerFrontend::prepare(const PromptInput& input) const 
         switch (*input.options.reasoning_effort) {
         case ReasoningEffort::Low:    strength = 8; break;
         case ReasoningEffort::Medium: strength = 32; break;
+        case ReasoningEffort::High:   strength = 256; break;
         case ReasoningEffort::XHigh:  strength = 512; break;
         }
     }
 
+    MusePreparedPrompt out;
     std::vector<std::string> sys_parts;
     sys_parts.push_back(
         "You are an open source large language model trained by Meta Superintelligence Labs");
@@ -749,7 +1027,8 @@ MusePreparedPrompt MuseGlimmerFrontend::prepare(const PromptInput& input) const 
 
     std::vector<std::string> tool_names;
     if (!input.options.tool_jsons.empty()) {
-        sys_parts.push_back(render_tool_defs(input.options.tool_jsons, tool_names));
+        sys_parts.push_back(
+            render_tool_defs(input.options.tool_jsons, tool_names, out.string_params_by_tool));
     }
 
     std::string lower_inst = instructions;
@@ -759,14 +1038,30 @@ MusePreparedPrompt MuseGlimmerFrontend::prepare(const PromptInput& input) const 
         sys_parts.push_back("Reasoning strength: " + std::to_string(strength) + ".");
     }
 
-    // Valid recipients block
+    // Valid recipients block (matches Meta's official Muse-Glimmer-1.5-30B chat_template.jinja)
     std::string recip_block =
-        "In each assistant message, specify a recipient with \"to=<recipient>\".\n"
-        "- \"self\": private chain-of-thought reasoning.\n";
-    std::vector<std::string> recips = {"\"self\""};
+        "Use the appropriate recipient for each message:\n\n"
+        "- \"self\": private reasoning and tool planning.\n"
+        "- \"commentary\": user-visible intermediate updates while the assistant will continue "
+        "working, including messages sent to the user before or between tool calls.\n";
+    std::vector<std::string> recips = {"\"self\"", "\"commentary\""};
     if (!tool_names.empty()) {
+        std::vector<std::string> tool_recips;
+        bool added_first_loose = false;
+        for (const auto& tn : tool_names) {
+            if (tn.size() >= 2 && tn.compare(tn.size() - 2, 2, ".*") == 0) {
+                tool_recips.push_back(tn);
+            } else if (!added_first_loose) {
+                tool_recips.push_back("[func_name] (e.g., " + tn + ")");
+                added_first_loose = true;
+            }
+        }
+        std::sort(tool_recips.begin(), tool_recips.end());
+        tool_recips.erase(std::unique(tool_recips.begin(), tool_recips.end()), tool_recips.end());
+        for (const auto& tr : tool_recips) {
+            recips.push_back("\"" + escape_header(tr) + "\"");
+        }
         recip_block += "- \"tool\" or \"[tool name]\": the name of the tool to call.\n";
-        recips.push_back("\"[func_name] (e.g., " + escape_header(tool_names[0]) + ")\"");
     }
     recips.push_back("\"user\"");
     recip_block +=
@@ -788,7 +1083,6 @@ MusePreparedPrompt MuseGlimmerFrontend::prepare(const PromptInput& input) const 
     prompt += "<|eot|>";
 
     // Remaining messages
-    MusePreparedPrompt out;
     for (std::size_t i = start_idx; i < input.messages.size(); ++i) {
         const auto& m     = input.messages[i];
         const bool is_last = (i + 1 == input.messages.size());
@@ -871,6 +1165,7 @@ PromptCapabilities MuseGlimmerFrontend::prompt_capabilities() const noexcept {
     caps.enable_thinking                  = true;
     caps.reasoning_effort.low             = true;
     caps.reasoning_effort.medium          = true;
+    caps.reasoning_effort.high            = true;
     caps.reasoning_effort.xhigh           = true;
     caps.reasoning_effort.default_effort  = ReasoningEffort::XHigh;
     return caps;
@@ -888,9 +1183,10 @@ ModelSamplingDefaults MuseGlimmerFrontend::sampling_defaults() noexcept {
 // Streaming Channel & ATEM Tool-Call Decoder
 // ---------------------------------------------------------------------------
 MuseStreamDecoder::MuseStreamDecoder(const MuseGlimmerFrontend& frontend, bool raw_output,
-                                     bool starts_in_content)
+                                     bool starts_in_content, ToolStringParamMap string_params)
     : frontend_(frontend), raw_output_(raw_output),
-      state_(starts_in_content ? State::InContent : State::ExpectHeader) {}
+      state_(starts_in_content ? State::InContent : State::ExpectHeader),
+      string_params_(std::move(string_params)) {}
 
 void MuseStreamDecoder::emit_utf8_safe(OutputChannel ch, std::string_view raw_bytes,
                                        std::vector<OutputDelta>& deltas_out) {
@@ -913,7 +1209,7 @@ void MuseStreamDecoder::emit_utf8_safe(OutputChannel ch, std::string_view raw_by
 void MuseStreamDecoder::flush_utf8_pending(OutputChannel ch,
                                            std::vector<OutputDelta>& deltas_out) {
     if (!pending_utf8_.empty()) {
-        std::string chunk = std::move(pending_utf8_);
+        std::string chunk = sanitize_utf8(pending_utf8_);
         pending_utf8_.clear();
         if (ch == OutputChannel::Reasoning) {
             reasoning_ += chunk;
@@ -924,111 +1220,153 @@ void MuseStreamDecoder::flush_utf8_pending(OutputChannel ch,
     }
 }
 
-void MuseStreamDecoder::parse_atem_buffer() {
+void MuseStreamDecoder::parse_atem_buffer(bool message_complete) {
     if (tool_buf_.empty()) { return; }
     const std::size_t calls_before = tool_calls_.size();
-    // Calls as the release's ATEM markup (<atem:invoke name="f"><atem:parameter name="k">v</atem:parameter>...) and
-    // the variants the model also writes: <invoke ...> or <function ...>, with or without the atem: prefix, and
-    // quoted or bare names. A call without a name takes the message's recipient.
-    static const std::regex call_re(
-        R"re(<(?:atem:)?(invoke|function)\b([^>]*)>([\s\S]*?)</(?:atem:)?\1\s*>)re");
-    static const std::regex param_re(
-        R"re(<(?:atem:)?parameter\b([^>]*)>([\s\S]*?)</(?:atem:)?parameter\s*>)re");
-    static const std::regex name_re(R"re(name\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))re");
-    auto attr_name = [](const std::string& attrs) {
-        std::smatch m;
-        if (!std::regex_search(attrs, m, name_re)) { return std::string(); }
-        return m[1].matched ? m[1].str() : m[2].matched ? m[2].str() : m[3].str();
-    };
-    std::string recipient = tool_recipient_;
+    std::string recipient          = tool_recipient_;
     if (recipient.rfind("functions.", 0) == 0) { recipient = recipient.substr(10); }
-    for (auto it = std::sregex_iterator(tool_buf_.begin(), tool_buf_.end(), call_re); it != std::sregex_iterator(); ++it) {
-        tool_diag_.marker_seen = true;
-        std::string fn_name = attr_name((*it)[2].str());
-        if (fn_name.empty() && recipient != "tool") { fn_name = recipient; }
-        const std::string body = (*it)[3].str();
-        Json args_obj = Json::object();
-        for (auto pit = std::sregex_iterator(body.begin(), body.end(), param_re); pit != std::sregex_iterator(); ++pit) {
-            const std::string key = attr_name((*pit)[1].str());
-            const std::string val = (*pit)[2].str();
-            if (key.empty()) { continue; }
-            const Json parsed = Json::parse(val, nullptr, false);
-            if (!parsed.is_discarded()) {
-                args_obj[key] = parsed;
-            } else {
-                args_obj[key] = val;
+
+    // 1. ATEM markup (<atem:invoke ...>, <invoke ...>, <atem:function ...>, <function ...>).
+    //    Parsed with plain string searches (O(N), O(1) stack) so multi-megabyte arguments never
+    //    overflow the stack like std::regex backtracking did.
+    const std::string_view buf(tool_buf_);
+    std::size_t pos = 0;
+    while (pos < buf.size()) {
+        const std::size_t lt = buf.find('<', pos);
+        if (lt == std::string_view::npos) { break; }
+        std::size_t p = lt + 1;
+        if (buf.substr(p, 5) == "atem:") { p += 5; }
+        std::string_view tag;
+        if (buf.substr(p, 6) == "invoke") {
+            tag = "invoke";
+        } else if (buf.substr(p, 8) == "function") {
+            tag = "function";
+        }
+        if (!tag.empty()) {
+            const std::size_t after = p + tag.size();
+            if (after < buf.size() && (buf[after] == '>' || is_ascii_space(buf[after]))) {
+                const std::size_t gt = buf.find('>', after);
+                if (gt == std::string_view::npos) { break; }
+                const auto [close_start, close_end] = find_closing_tag(buf, gt + 1, tag);
+                if (close_start != std::string_view::npos) {
+                    tool_diag_.marker_seen = true;
+                    std::string fn_name    = extract_name_attr(buf.substr(after, gt - after));
+                    if (fn_name.empty() && recipient != "tool") { fn_name = recipient; }
+                    const std::string_view body = buf.substr(gt + 1, close_start - (gt + 1));
+                    OrderedJson args_obj        = parse_atem_params(body, fn_name, string_params_);
+                    if (!fn_name.empty()) {
+                        tool_calls_.push_back(
+                            GeneratedToolCall{std::move(fn_name), dump_json_utf8_safe(args_obj)});
+                        tool_diag_.structured_call_count++;
+                    }
+                    pos = close_end;
+                    continue;
+                }
             }
         }
-        if (!fn_name.empty()) {
-            tool_calls_.push_back(GeneratedToolCall{std::move(fn_name), args_obj.dump()});
-            tool_diag_.structured_call_count++;
-        }
+        pos = lt + 1;
     }
-    if (tool_calls_.size() == calls_before && !recipient.empty() && recipient != "tool") {
-        // Bare parameters addressed to a tool (to=<tool> then <atem:parameter name="k">v</atem:parameter> ...,
-        // with no invoke/function wrapper) are that tool's call.
-        Json args_obj = Json::object();
-        for (auto pit = std::sregex_iterator(tool_buf_.begin(), tool_buf_.end(), param_re);
-             pit != std::sregex_iterator(); ++pit) {
-            const std::string key = attr_name((*pit)[1].str());
-            if (key.empty()) { continue; }
-            const std::string val = (*pit)[2].str();
-            const Json parsed = Json::parse(val, nullptr, false);
-            if (!parsed.is_discarded()) {
-                args_obj[key] = parsed;
-            } else {
-                args_obj[key] = val;
-            }
-        }
+
+    // 2. Bare parameters addressed to a tool (to=<tool> then <atem:parameter ...> ... with no
+    //    invoke/function wrapper). Only accepted when the message actually finished so an output
+    //    limit cannot emit a truncated call with missing parameters.
+    if (message_complete && tool_calls_.size() == calls_before && !recipient.empty() &&
+        recipient != "tool") {
+        OrderedJson args_obj = parse_atem_params(buf, recipient, string_params_);
         if (!args_obj.empty()) {
             tool_diag_.marker_seen = true;
-            tool_calls_.push_back(GeneratedToolCall{recipient, args_obj.dump()});
+            tool_calls_.push_back(
+                GeneratedToolCall{recipient, dump_json_utf8_safe(args_obj)});
             tool_diag_.structured_call_count++;
         }
     }
+
+    // 3. Plain JSON object (optionally in a ``` fence) or YAML-style `key: value` lines.
     if (tool_calls_.size() == calls_before) {
-        // The system prompt names the tool as the recipient ("to=[func_name]"). A body of plain JSON arguments
-        // (optionally in a ``` fence) is that tool's call; anything else is reported instead of being dropped.
         std::string body = tool_buf_;
-        auto trim = [](std::string& x) {
+        auto trim        = [](std::string& x) {
             const auto b = x.find_first_not_of(" \t\r\n");
             const auto e = x.find_last_not_of(" \t\r\n");
-            x = (b == std::string::npos) ? std::string() : x.substr(b, e - b + 1);
+            x            = (b == std::string::npos) ? std::string() : x.substr(b, e - b + 1);
         };
         trim(body);
         if (body.rfind("```", 0) == 0) {
-            const auto nl = body.find('\n');
+            const auto nl    = body.find('\n');
             const auto close = body.rfind("```");
             if (nl != std::string::npos && close != std::string::npos && close > nl) {
                 body = body.substr(nl + 1, close - nl - 1);
                 trim(body);
             }
         }
-        std::string name = tool_recipient_;
-        if (name.rfind("functions.", 0) == 0) { name = name.substr(10); }
-        Json args = Json::parse(body, nullptr, false);
-        if (args.is_discarded() && !body.empty()) {
-            // YAML-style arguments, one `key: value` per line (file_path: api.py); each value is read as JSON
-            // when it parses, else kept as a string. Any other line means this is not an argument list.
-            static const std::regex kv_re(R"re(^\s*([A-Za-z_][A-Za-z0-9_\-]*)\s*:\s?(.*?)\s*$)re");
-            Json kv = Json::object();
-            bool all_lines = true;
+        std::string name = recipient;
+        OrderedJson args = OrderedJson::parse(body, nullptr, false);
+        if (message_complete && args.is_discarded() && !body.empty()) {
+            // YAML-style arguments, one `key: value` per line (plain-string parser, no regex).
+            OrderedJson kv    = OrderedJson::object();
+            bool all_lines    = true;
             std::size_t start = 0;
             while (start <= body.size()) {
                 std::size_t nl = body.find('\n', start);
                 if (nl == std::string::npos) { nl = body.size(); }
-                const std::string line = body.substr(start, nl - start);
+                const std::string_view line(body.data() + start, nl - start);
                 start = nl + 1;
-                if (line.find_first_not_of(" \t\r") == std::string::npos) { continue; }
-                std::smatch m;
-                if (!std::regex_match(line, m, kv_re)) { all_lines = false; break; }
-                const Json v = Json::parse(m[2].str(), nullptr, false);
-                kv[m[1].str()] = v.is_discarded() ? Json(m[2].str()) : v;
+                std::size_t i = 0;
+                while (i < line.size() && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r')) {
+                    ++i;
+                }
+                if (i == line.size()) { continue; }
+                const std::size_t key_start = i;
+                const char c0               = line[i];
+                if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_')) {
+                    all_lines = false;
+                    break;
+                }
+                ++i;
+                while (i < line.size() && is_ident_char(line[i])) { ++i; }
+                const std::string key(line.substr(key_start, i - key_start));
+                while (i < line.size() && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r')) {
+                    ++i;
+                }
+                if (i >= line.size() || line[i] != ':') {
+                    all_lines = false;
+                    break;
+                }
+                ++i;
+                if (i < line.size() && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r')) {
+                    ++i;
+                }
+                std::size_t end = line.size();
+                while (end > i && (line[end - 1] == ' ' || line[end - 1] == '\t' ||
+                                   line[end - 1] == '\r')) {
+                    --end;
+                }
+                const std::string_view val = line.substr(i, end - i);
+                kv[key]                    = parse_atem_value(val, string_params_, name, key);
             }
             if (all_lines && !kv.empty()) { args = std::move(kv); }
         }
+        if (!args.is_discarded() && args.is_object() && args.size() == 2 &&
+            args.contains("name") && args["name"].is_string()) {
+            // Safety net: unwrap `{"name": "<tool>", "parameters"|"arguments": {...}}` when the
+            // model wraps its arguments one level too deep.
+            const char* inner_key = nullptr;
+            if (args.contains("parameters") && args["parameters"].is_object()) {
+                inner_key = "parameters";
+            } else if (args.contains("arguments") && args["arguments"].is_object()) {
+                inner_key = "arguments";
+            }
+            if (inner_key != nullptr) {
+                std::string wrapped = args["name"].get<std::string>();
+                if (wrapped.rfind("functions.", 0) == 0) { wrapped = wrapped.substr(10); }
+                if (!wrapped.empty() && (name.empty() || name == "tool" || wrapped == name)) {
+                    if (name.empty() || name == "tool") { name = std::move(wrapped); }
+                    args = std::move(args[inner_key]);
+                }
+            }
+        }
         if (!name.empty() && name != "tool" && !args.is_discarded() && args.is_object()) {
-            tool_calls_.push_back(GeneratedToolCall{std::move(name), args.dump()});
+            tool_calls_.push_back(
+                GeneratedToolCall{std::move(name), dump_json_utf8_safe(args)});
             tool_diag_.structured_call_count++;
         } else {
             std::fprintf(stderr, "[muse] tool message to=%s was not parsed (%zu bytes): %.400s\n",
@@ -1056,7 +1394,7 @@ bool MuseStreamDecoder::push_token(TokenId tok, std::vector<OutputDelta>& deltas
         } else if (state_ == State::InContent) {
             flush_utf8_pending(OutputChannel::Content, deltas_out);
         } else if (state_ == State::InToolCall) {
-            parse_atem_buffer();
+            parse_atem_buffer(/*message_complete=*/true);
         }
         header_buf_.clear();
         state_ = State::ExpectHeader;
@@ -1070,20 +1408,26 @@ bool MuseStreamDecoder::push_token(TokenId tok, std::vector<OutputDelta>& deltas
     }
 
     if (tok == 200023 /* <|message|> */) {
-        if (header_buf_.find("to=self") != std::string::npos) {
-            state_ = State::InReasoning;
-        } else if (header_buf_.find("to=user") != std::string::npos ||
-                   header_buf_.find("to=commentary") != std::string::npos ||
-                   header_buf_.find("to=") == std::string::npos) {
+        const auto to = header_buf_.find("to=");
+        if (to == std::string::npos) {
             state_ = State::InContent;
         } else {
-            state_ = State::InToolCall;
-            tool_buf_.clear();
-            const auto to = header_buf_.find("to=");
             std::size_t e = to + 3;
-            while (e < header_buf_.size() && !std::isspace(static_cast<unsigned char>(header_buf_[e])) &&
-                   header_buf_[e] != '<') { ++e; }
-            tool_recipient_ = header_buf_.substr(to + 3, e - (to + 3));
+            while (e < header_buf_.size() &&
+                   !std::isspace(static_cast<unsigned char>(header_buf_[e])) &&
+                   header_buf_[e] != '<') {
+                ++e;
+            }
+            const std::string recipient = header_buf_.substr(to + 3, e - (to + 3));
+            if (recipient == "self") {
+                state_ = State::InReasoning;
+            } else if (recipient == "user" || recipient == "commentary" || recipient.empty()) {
+                state_ = State::InContent;
+            } else {
+                state_ = State::InToolCall;
+                tool_buf_.clear();
+                tool_recipient_ = recipient;
+            }
         }
         header_buf_.clear();
         return false;
@@ -1120,7 +1464,7 @@ void MuseStreamDecoder::finish(std::vector<OutputDelta>& deltas_out) {
     } else if (state_ == State::InContent) {
         flush_utf8_pending(OutputChannel::Content, deltas_out);
     } else if (state_ == State::InToolCall) {
-        parse_atem_buffer();
+        parse_atem_buffer(/*message_complete=*/stopped_by_model_);
     }
     if (!raw_output_ && stopped_by_model_ && tool_calls_.empty() && content_.find_first_not_of(" \t\r\n") == std::string::npos) {
         // A turn with neither an answer nor a tool call: log what the model wrote, so it can be diagnosed.

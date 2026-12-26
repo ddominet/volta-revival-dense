@@ -191,5 +191,17 @@ int main() {
     failures += expect_size(pinned.size(), 128, "pinned.size");
     std::memset(pinned.data(), 0x5a, pinned.size());
 
+    // A failed cudaMalloc must clear CUDA's sticky last error so subsequent CUDA_CHECK calls
+    // on unrelated requests do not abort the server.
+    failures += expect_throws<std::runtime_error>(
+        [] { ninfer::DeviceBuffer impossible(std::size_t{1} << 50); },
+        "oversized DeviceBuffer allocation");
+    const cudaError_t after_oom = cudaGetLastError();
+    if (after_oom != cudaSuccess) {
+        ++failures;
+        std::cerr << "CUDA sticky error was not cleared after failed DeviceBuffer allocation: "
+                  << cudaGetErrorName(after_oom) << '\n';
+    }
+
     return failures == 0 ? 0 : fail("arena test failed");
 }

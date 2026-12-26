@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <mutex>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -40,6 +41,13 @@ using Clock = std::chrono::steady_clock;
 using Cfg   = MuseGlimmerConfig;
 namespace mg = ninfer::ops::muse_glimmer;
 using DfCfg  = mg::DFlash2Config;
+
+bool is_cuda_oom_error(const char* msg) noexcept {
+    if (msg == nullptr) { return false; }
+    const std::string_view sv(msg);
+    return sv.find("out of memory") != std::string_view::npos ||
+           sv.find("cudaErrorMemoryAllocation") != std::string_view::npos;
+}
 
 struct DFlash2LayerWeights {
     mg::Nvfp4Matrix q_proj;     // (4096, 6656)
@@ -227,6 +235,15 @@ struct MuseGlimmerRunner::Impl {
     std::unordered_map<std::uint64_t, SlidingSnap> sliding_snaps;
     std::size_t sliding_snap_used_bytes = 0;
 
+    struct PendingSlotImage {
+        int vis_tok_start = 0; // index into all_vis_positions
+        int n_tokens      = 0; // (grid_h / 2) * (grid_w / 2)
+        int first_pos     = 0; // all_vis_positions[vis_tok_start]
+        int last_pos      = 0; // all_vis_positions[vis_tok_start + n_tokens - 1]
+        VisionImageInput input;
+        std::shared_ptr<const std::vector<std::uint16_t>> h_embeds;
+    };
+
     struct BatchSlot {
         bool in_use             = false;
         bool dflash_synced      = false;
@@ -245,7 +262,7 @@ struct MuseGlimmerRunner::Impl {
         std::vector<std::uint64_t> img_hashes;
         std::vector<int> phys_pages;
         std::vector<std::int32_t> all_vis_positions;
-        std::unique_ptr<DeviceBuffer> d_vis_embeds;
+        std::vector<PendingSlotImage> pending_images;
         std::unordered_map<std::int32_t, int> gen_counts;
         int pen_counted = 0; // generated tokens (from prompt_len on, incl. anchor) applied to gen_counts
         bool penalty_dirty = false;
@@ -255,13 +272,13 @@ struct MuseGlimmerRunner::Impl {
     half* d_batch_last_x   = nullptr;
     float* d_batch_last_sx = nullptr;
 
-    // Pre-allocated Vision scratch & 128 MiB In-VRAM LRU Encoded-Image Embedding Cache
+    // Pre-allocated Vision scratch & Host-RAM LRU Encoded-Image Embedding Cache (--media-cache-mib)
     struct VisionCacheEntry {
-        std::uint64_t key        = 0;
-        int n_tokens             = 0;
-        std::uint64_t last_used  = 0;
-        std::size_t bytes        = 0;
-        std::unique_ptr<DeviceBuffer> d_embeds;
+        std::uint64_t key       = 0;
+        int n_tokens            = 0;
+        std::uint64_t last_used = 0;
+        std::size_t bytes       = 0;
+        std::shared_ptr<const std::vector<std::uint16_t>> h_embeds;
     };
     std::unique_ptr<DeviceBuffer> vis_pv_buf;   // 4096 * 1176 * 2B (~9.2 MiB)
     std::size_t vis_pv_buf_bytes   = 0;
@@ -269,8 +286,10 @@ struct MuseGlimmerRunner::Impl {
     std::size_t vis_lpos_buf_bytes = 0;
     std::unordered_map<std::uint64_t, VisionCacheEntry> vis_embed_cache;
     std::size_t vis_cache_used_bytes   = 0;
-    std::size_t vis_cache_budget_bytes = 128ULL * 1024ULL * 1024ULL;
+    std::size_t vis_cache_budget_bytes = 1024ULL * 1024ULL * 1024ULL;
     std::uint64_t vis_cache_tick       = 0;
+    mutable std::mutex vis_cache_mu;
+    VisionCacheStats vis_cache_stats{};
 
     // Optional Online Streaming NoPE Spherical FMM-2 Index (~67 MiB at 512K, ~134 MiB at 1M!)
     std::unique_ptr<DeviceBuffer> fmm_arena;
@@ -478,7 +497,9 @@ struct MuseGlimmerRunner::Impl {
     }
 
     Impl(const std::filesystem::path& artifact_path, const RunnerOptions& options)
-        : device(options.device_index), opts(options) {
+        : device(options.device_index), opts(options),
+          vis_cache_budget_bytes(options.media_cache_bytes) {
+        vis_cache_stats.capacity_bytes = options.media_cache_bytes;
         const auto t_start = Clock::now();
         artifact::Reader reader(artifact_path);
         if (reader.identity().model_id != "muse-glimmer-1.5-30b") {
@@ -1553,67 +1574,213 @@ struct MuseGlimmerRunner::Impl {
         vision_loaded = true;
     }
 
-    // Encode one image into `dst_embeds` [n_merged, 6656] FP16 using the 128 MiB In-VRAM LRU Cache!
-    // Returns true on cache HIT (0.0 ms Vision Tower!), false on MISS (encoded & cached).
-    bool encode_image_cached(const VisionImageInput& img, half* dst_embeds, double& vis_ms_out) {
+    // Evict one stored prefix state (batched sliding snapshot or single-session checkpoint)
+    // to free VRAM under memory pressure. Returns true if a state was evicted.
+    bool evict_one_prefix_state() {
+        if (!sliding_snaps.empty()) {
+            auto vic = pick_snap_victim();
+            for (auto& [h, other] : sliding_snaps) {
+                if (other.parent == vic->first) { other.parent = vic->second.parent; }
+            }
+            sliding_snap_used_bytes -= vic->second.blob_bytes;
+            sliding_snaps.erase(vic);
+            cache_stats.slots           = sliding_snaps.size() + prefix_slots.size();
+            cache_stats.used_vram_bytes = sliding_snap_used_bytes + prefix_used_bytes;
+            return true;
+        }
+        if (!prefix_slots.empty()) {
+            auto vic = std::min_element(
+                prefix_slots.begin(), prefix_slots.end(),
+                [](const PrefixSlot& a, const PrefixSlot& b) { return a.last_used < b.last_used; });
+            prefix_used_bytes -= vic->blob_bytes;
+            prefix_slots.erase(vic);
+            cache_stats.slots           = sliding_snaps.size() + prefix_slots.size();
+            cache_stats.used_vram_bytes = sliding_snap_used_bytes + prefix_used_bytes;
+            return true;
+        }
+        return false;
+    }
+
+    // Allocate a DeviceBuffer, evicting stored prefix states on CUDA OOM before giving up.
+    std::unique_ptr<DeviceBuffer> alloc_device_with_eviction(std::size_t bytes) {
+        while (true) {
+            try {
+                return std::make_unique<DeviceBuffer>(bytes);
+            } catch (const std::runtime_error& e) {
+                (void)cudaGetLastError();
+                if (!is_cuda_oom_error(e.what()) || !evict_one_prefix_state()) { throw; }
+            }
+        }
+    }
+
+    static std::uint64_t vision_cache_key(const VisionImageInput& img) noexcept {
+        return radix_mix64(
+            img.content_hash,
+            (static_cast<std::uint64_t>(img.grid_h) << 32) | static_cast<std::uint64_t>(img.grid_w));
+    }
+
+    // Look up an already-encoded image in the host-RAM LRU cache (0 GPU work, 0 VRAM).
+    std::shared_ptr<const std::vector<std::uint16_t>> lookup_vision_cache(
+        const VisionImageInput& img) {
+        const int n_merged      = (img.grid_h * img.grid_w) / 4;
+        const std::uint64_t key = vision_cache_key(img);
+        auto it                 = vis_embed_cache.find(key);
+        if (it != vis_embed_cache.end() && it->second.n_tokens == n_merged) {
+            it->second.last_used = ++vis_cache_tick;
+            {
+                std::lock_guard<std::mutex> lk(vis_cache_mu);
+                vis_cache_stats.hits++;
+            }
+            return it->second.h_embeds;
+        }
+        return nullptr;
+    }
+
+    // Encode one image via the 50-layer Volta Vision Tower into host RAM, reusing/populating
+    // the host-RAM LRU cache (--media-cache-mib). Only one image's output buffer (<= 52 MiB)
+    // is ever allocated on the GPU, and it is freed immediately after D2H copy.
+    std::shared_ptr<const std::vector<std::uint16_t>> encode_image_to_host(
+        const VisionImageInput& img, double& vis_ms_out) {
+        if (auto cached = lookup_vision_cache(img)) { return cached; }
+
         const int n_patches = img.grid_h * img.grid_w;
         const int n_merged  = n_patches / 4;
         const std::size_t emb_bytes =
             static_cast<std::size_t>(n_merged) * Cfg::kHidden * sizeof(half);
-        const std::uint64_t key = radix_mix64(
-            img.content_hash,
-            (static_cast<std::uint64_t>(img.grid_h) << 32) | static_cast<std::uint64_t>(img.grid_w));
-        auto it = vis_embed_cache.find(key);
-        if (it != vis_embed_cache.end() && it->second.n_tokens == n_merged) {
-            it->second.last_used = ++vis_cache_tick;
-            CUDA_CHECK(cudaMemcpyAsync(dst_embeds, it->second.d_embeds->p, emb_bytes,
-                                       cudaMemcpyDeviceToDevice, device.stream));
-            return true;
-        }
-
-        const auto tv0 = Clock::now();
         const std::size_t pv_bytes =
             static_cast<std::size_t>(n_patches) * mg::VisionTowerWeights::kPatchDim * sizeof(half);
         if (img.pixel_values_f16.size() * sizeof(std::uint16_t) != pv_bytes) {
             throw std::invalid_argument("MuseVision: pixel_values_f16 byte length mismatch");
         }
-        std::unique_ptr<DeviceBuffer> tmp_pv;
-        void* pv_ptr = vis_pv_buf ? vis_pv_buf->p : nullptr;
-        if (!vis_pv_buf || pv_bytes > vis_pv_buf_bytes) {
-            tmp_pv = std::make_unique<DeviceBuffer>(align_up(pv_bytes, 4096));
-            pv_ptr = tmp_pv->p;
+
+        const auto tv0 = Clock::now();
+        auto h_embeds  = std::make_shared<std::vector<std::uint16_t>>(
+            static_cast<std::size_t>(n_merged) * Cfg::kHidden);
+        while (true) {
+            try {
+                std::unique_ptr<DeviceBuffer> tmp_pv;
+                void* pv_ptr = vis_pv_buf ? vis_pv_buf->p : nullptr;
+                if (!vis_pv_buf || pv_bytes > vis_pv_buf_bytes) {
+                    tmp_pv = alloc_device_with_eviction(align_up(pv_bytes, 4096));
+                    pv_ptr = tmp_pv->p;
+                }
+                auto d_out = alloc_device_with_eviction(align_up(emb_bytes, 4096));
+                CUDA_CHECK(cudaMemcpyAsync(pv_ptr, img.pixel_values_f16.data(), pv_bytes,
+                                           cudaMemcpyHostToDevice, device.stream));
+                half* w_stage = static_cast<half*>(workspace_buf->p);
+                mg::run_muse_vision_tower(vision_cublas, vision_weights,
+                                          static_cast<const half*>(pv_ptr), img.grid_h, img.grid_w,
+                                          w_stage, static_cast<half*>(d_out->p), device.stream);
+                CUDA_CHECK(cudaMemcpyAsync(h_embeds->data(), d_out->p, emb_bytes,
+                                           cudaMemcpyDeviceToHost, device.stream));
+                CUDA_CHECK(cudaStreamSynchronize(device.stream));
+                break;
+            } catch (const std::runtime_error& e) {
+                (void)cudaGetLastError();
+                if (!is_cuda_oom_error(e.what()) || !evict_one_prefix_state()) { throw; }
+            }
         }
-        CUDA_CHECK(cudaMemcpyAsync(pv_ptr, img.pixel_values_f16.data(), pv_bytes,
-                                   cudaMemcpyHostToDevice, device.stream));
-        half* w_stage = static_cast<half*>(workspace_buf->p);
-        mg::run_muse_vision_tower(vision_cublas, vision_weights, static_cast<const half*>(pv_ptr),
-                                  img.grid_h, img.grid_w, w_stage, dst_embeds, device.stream);
-        CUDA_CHECK(cudaStreamSynchronize(device.stream));
         vis_ms_out += std::chrono::duration<double, std::milli>(Clock::now() - tv0).count();
 
-        // Store in 128 MiB In-VRAM LRU encoded-image cache!
-        const std::size_t alloc_b = align_up(emb_bytes, 4096);
-        if (alloc_b <= vis_cache_budget_bytes) {
-            while (vis_cache_used_bytes + alloc_b > vis_cache_budget_bytes &&
+        const std::uint64_t key = vision_cache_key(img);
+        std::uint64_t evicted   = 0;
+        bool oversize           = false;
+        if (vis_cache_budget_bytes > 0 && emb_bytes <= vis_cache_budget_bytes) {
+            while (vis_cache_used_bytes + emb_bytes > vis_cache_budget_bytes &&
                    !vis_embed_cache.empty()) {
                 auto vic = std::min_element(
                     vis_embed_cache.begin(), vis_embed_cache.end(),
                     [](const auto& a, const auto& b) { return a.second.last_used < b.second.last_used; });
                 vis_cache_used_bytes -= vic->second.bytes;
                 vis_embed_cache.erase(vic);
+                ++evicted;
             }
             VisionCacheEntry ent;
             ent.key       = key;
             ent.n_tokens  = n_merged;
             ent.last_used = ++vis_cache_tick;
-            ent.bytes     = alloc_b;
-            ent.d_embeds  = std::make_unique<DeviceBuffer>(alloc_b);
-            CUDA_CHECK(cudaMemcpyAsync(ent.d_embeds->p, dst_embeds, emb_bytes,
-                                       cudaMemcpyDeviceToDevice, device.stream));
-            vis_cache_used_bytes += alloc_b;
+            ent.bytes     = emb_bytes;
+            ent.h_embeds  = h_embeds;
+            vis_cache_used_bytes += emb_bytes;
             vis_embed_cache.emplace(key, std::move(ent));
+        } else if (vis_cache_budget_bytes > 0) {
+            oversize = true;
         }
-        return false;
+        {
+            std::lock_guard<std::mutex> lk(vis_cache_mu);
+            vis_cache_stats.misses++;
+            vis_cache_stats.evictions += evicted;
+            if (oversize) { vis_cache_stats.oversize_bypass++; }
+            vis_cache_stats.retained_bytes = vis_cache_used_bytes;
+            vis_cache_stats.entries        = vis_embed_cache.size();
+        }
+        return h_embeds;
+    }
+
+    // Upload only the vision embedding rows overlapping [chunk_pos0, chunk_pos1) from host RAM
+    // into a temporary chunk-sized GPU buffer, and populate local token positions.
+    struct ChunkVisionUpload {
+        std::unique_ptr<DeviceBuffer> d_embeds;
+        std::unique_ptr<DeviceBuffer> tmp_lpos;
+        const std::int32_t* lpos_dev = nullptr;
+        int count                    = 0;
+    };
+
+    ChunkVisionUpload upload_chunk_vision(int chunk_pos0, int chunk_pos1,
+                                          const std::vector<std::int32_t>& all_vis_positions,
+                                          const std::vector<PendingSlotImage>& images) {
+        ChunkVisionUpload out;
+        std::vector<std::int32_t> local_pos;
+        struct SliceCopy {
+            const std::uint16_t* src = nullptr;
+            int rows                 = 0;
+        };
+        std::vector<SliceCopy> copies;
+        for (const auto& img : images) {
+            if (img.last_pos < chunk_pos0 || img.first_pos >= chunk_pos1) { continue; }
+            if (!img.h_embeds) {
+                throw std::logic_error("MuseVision: image embedding missing for active chunk");
+            }
+            const auto beg = all_vis_positions.begin() + img.vis_tok_start;
+            const auto end = beg + img.n_tokens;
+            const auto lo  = std::lower_bound(beg, end, chunk_pos0);
+            const auto hi  = std::lower_bound(lo, end, chunk_pos1);
+            if (lo == hi) { continue; }
+            const int row0 = static_cast<int>(lo - beg);
+            const int rows = static_cast<int>(hi - lo);
+            for (auto it = lo; it != hi; ++it) { local_pos.push_back(*it - chunk_pos0); }
+            copies.push_back(SliceCopy{
+                img.h_embeds->data() + static_cast<std::size_t>(row0) * Cfg::kHidden,
+                rows,
+            });
+        }
+        if (local_pos.empty()) { return out; }
+
+        out.count = static_cast<int>(local_pos.size());
+        const std::size_t emb_bytes =
+            static_cast<std::size_t>(out.count) * Cfg::kHidden * sizeof(half);
+        out.d_embeds = alloc_device_with_eviction(align_up(emb_bytes, 4096));
+
+        std::size_t dst_row = 0;
+        auto* dst_base      = static_cast<half*>(out.d_embeds->p);
+        for (const auto& c : copies) {
+            const std::size_t copy_bytes =
+                static_cast<std::size_t>(c.rows) * Cfg::kHidden * sizeof(half);
+            CUDA_CHECK(cudaMemcpyAsync(dst_base + dst_row * Cfg::kHidden, c.src, copy_bytes,
+                                       cudaMemcpyHostToDevice, device.stream));
+            dst_row += static_cast<std::size_t>(c.rows);
+        }
+
+        const std::size_t lp_bytes = static_cast<std::size_t>(out.count) * sizeof(std::int32_t);
+        void* lp_ptr               = vis_lpos_buf ? vis_lpos_buf->p : nullptr;
+        if (!vis_lpos_buf || lp_bytes > vis_lpos_buf_bytes) {
+            out.tmp_lpos = alloc_device_with_eviction(align_up(lp_bytes, 256));
+            lp_ptr       = out.tmp_lpos->p;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(lp_ptr, local_pos.data(), lp_bytes, cudaMemcpyHostToDevice,
+                                   device.stream));
+        out.lpos_dev = static_cast<const std::int32_t*>(lp_ptr);
+        return out;
     }
 
     // Copy `n_toks` (1..63) from physical page `src_pg` to `dst_pg` across all 13 full layers (CoW!)
@@ -1790,7 +1957,25 @@ struct MuseGlimmerRunner::Impl {
         sn.last_used  = ++prefix_tick;
         sn.blob_bytes = total;
         sn.off_dflash = off_df;
-        sn.gpu_blob   = std::make_unique<DeviceBuffer>(total);
+        while (true) {
+            try {
+                sn.gpu_blob = std::make_unique<DeviceBuffer>(total);
+                break;
+            } catch (const std::runtime_error& e) {
+                (void)cudaGetLastError();
+                if (!is_cuda_oom_error(e.what()) || sliding_snaps.empty()) {
+                    // Optional snapshot: skip cleanly under VRAM pressure rather than failing the request.
+                    return;
+                }
+                auto vic = pick_snap_victim();
+                for (auto& [h, other] : sliding_snaps) {
+                    if (other.parent == vic->first) { other.parent = vic->second.parent; }
+                }
+                if (sn.parent == vic->first) { sn.parent = vic->second.parent; }
+                sliding_snap_used_bytes -= vic->second.blob_bytes;
+                sliding_snaps.erase(vic);
+            }
+        }
 
         auto* dst       = static_cast<std::uint8_t*>(sn.gpu_blob->p);
         const int s_cap = sliding_pool[0].capacity;
@@ -3581,6 +3766,11 @@ CachedPrefillResult MuseGlimmerRunner::prefill_cached(const std::vector<std::int
 
 bool MuseGlimmerRunner::has_vision() const noexcept { return impl_->vision_loaded; }
 
+VisionCacheStats MuseGlimmerRunner::vision_cache_stats() const noexcept {
+    std::lock_guard<std::mutex> lk(impl_->vis_cache_mu);
+    return impl_->vis_cache_stats;
+}
+
 VisionPrefillResult MuseGlimmerRunner::prefill_multimodal_cached(
     const std::vector<std::int32_t>& tokens, const std::vector<VisionImageInput>& images,
     bool auto_checkpoint, StepTiming* timing) {
@@ -3686,31 +3876,31 @@ VisionPrefillResult MuseGlimmerRunner::prefill_multimodal_cached(
     const int last_vis_pos = all_vis_positions.empty() ? -1 : all_vis_positions.back();
     const bool need_vision = (last_vis_pos >= best_lcp);
 
-    // Encode images via 50-layer Volta Vision Tower + 128 MiB In-VRAM LRU Image Cache ONLY if needed!
-    std::unique_ptr<DeviceBuffer> d_all_vis_embeds;
+    // Prepare lazy per-image tracking: each image is encoded into host RAM only when prefill
+    // reaches it, and each chunk uploads only its own rows (<= 4096 tokens / 52 MiB) to the GPU.
+    std::vector<Impl::PendingSlotImage> pending_images;
     if (need_vision) {
-        const std::size_t vis_bytes =
-            static_cast<std::size_t>(expected_vis_tokens) * Cfg::kHidden * sizeof(half);
-        d_all_vis_embeds = std::make_unique<DeviceBuffer>(align_up(vis_bytes, 4096));
-        half* dst_embeds = static_cast<half*>(d_all_vis_embeds->p);
-
-        int tok_cursor  = 0;
-        double vis_ms   = 0.0;
+        int tok_cursor = 0;
         for (const auto& img : images) {
             const int n_merged = (img.grid_h * img.grid_w) / 4;
-            // Only encode images that overlap the uncached delta [best_lcp, target_n)!
-            const int img_last_pos = all_vis_positions[tok_cursor + n_merged - 1];
-            if (img_last_pos >= best_lcp) {
-                impl_->encode_image_cached(
-                    img, dst_embeds + static_cast<std::size_t>(tok_cursor) * Cfg::kHidden, vis_ms);
+            const int first_p  = all_vis_positions[tok_cursor];
+            const int last_p   = all_vis_positions[tok_cursor + n_merged - 1];
+            if (last_p >= best_lcp) {
+                Impl::PendingSlotImage pi;
+                pi.vis_tok_start = tok_cursor;
+                pi.n_tokens      = n_merged;
+                pi.first_pos     = first_p;
+                pi.last_pos      = last_p;
+                pi.input         = img;
+                pending_images.push_back(std::move(pi));
             }
             tok_cursor += n_merged;
         }
-        res.vision_ms = vis_ms;
     }
 
-    // 4. Prefill delta [best_lcp, target_n), scattering vision embeddings into each chunk!
+    // 4. Prefill delta [best_lcp, target_n), lazily encoding & uploading each chunk's vision rows!
     const auto tp0   = Clock::now();
+    double vis_ms    = 0.0;
     const int delta_n = target_n - best_lcp;
     const int end_pos = target_n;
     const int df_start = std::max(best_lcp, end_pos - DfCfg::kSlidingWindow);
@@ -3720,40 +3910,42 @@ VisionPrefillResult MuseGlimmerRunner::prefill_multimodal_cached(
             : impl_->opts.prefill_chunk;
 
     int last_len = 0;
-    for (int off = 0; off < delta_n; off += eff_chunk) {
+    for (int off = 0; off < delta_n; off += last_len) {
         last_len             = std::min(eff_chunk, delta_n - off);
         const int chunk_pos0 = best_lcp + off;
+        if (need_vision && last_len > 4096) {
+            for (const auto& pi : pending_images) {
+                if (pi.last_pos >= chunk_pos0 && pi.first_pos < chunk_pos0 + last_len) {
+                    last_len = 4096;
+                    break;
+                }
+            }
+        }
         const int chunk_pos1 = chunk_pos0 + last_len;
 
         if (need_vision) {
-            // Find contiguous range of vision embeddings whose global pos is in [chunk_pos0, chunk_pos1)
-            std::vector<std::int32_t> local_pos;
-            int first_vi = -1;
-            int last_vi  = -1;
-            for (int vi = 0; vi < expected_vis_tokens; ++vi) {
-                const int gp = all_vis_positions[vi];
-                if (gp >= chunk_pos0 && gp < chunk_pos1) {
-                    if (first_vi < 0) { first_vi = vi; }
-                    last_vi = vi;
-                    local_pos.push_back(gp - chunk_pos0);
+            for (auto& pi : pending_images) {
+                if (pi.last_pos < chunk_pos0 || pi.first_pos >= chunk_pos1) { continue; }
+                if (!pi.h_embeds) {
+                    pi.h_embeds = impl_->encode_image_to_host(pi.input, vis_ms);
+                    pi.input.pixel_values_f16.clear();
+                    pi.input.pixel_values_f16.shrink_to_fit();
                 }
             }
-            if (!local_pos.empty()) {
-                // Note: vision positions in a prompt are strictly monotonic, so [first_vi..last_vi]
-                // is contiguous in d_all_vis_embeds!
-                const int cnt = static_cast<int>(local_pos.size());
-                DeviceBuffer d_lpos(align_up(cnt * sizeof(std::int32_t), 256));
-                CUDA_CHECK(cudaMemcpyAsync(d_lpos.p, local_pos.data(), cnt * sizeof(std::int32_t),
-                                           cudaMemcpyHostToDevice, impl_->device.stream));
-                const half* vis_slice = static_cast<const half*>(d_all_vis_embeds->p) +
-                                        static_cast<std::size_t>(first_vi) * Cfg::kHidden;
+            auto upload =
+                impl_->upload_chunk_vision(chunk_pos0, chunk_pos1, all_vis_positions, pending_images);
+            if (upload.count > 0) {
                 impl_->run_layers(tokens.data() + chunk_pos0, last_len, chunk_pos0, timing,
-                                  vis_slice, static_cast<const std::int32_t*>(d_lpos.p), cnt,
-                                  false, /*skip_last_layer_out=*/off + last_len < delta_n);
+                                  static_cast<const half*>(upload.d_embeds->p), upload.lpos_dev,
+                                  upload.count, false,
+                                  /*skip_last_layer_out=*/off + last_len < delta_n);
                 CUDA_CHECK(cudaStreamSynchronize(impl_->device.stream));
             } else {
                 impl_->run_layers(tokens.data() + chunk_pos0, last_len, chunk_pos0, timing,
                                   nullptr, nullptr, 0, false, off + last_len < delta_n);
+            }
+            for (auto& pi : pending_images) {
+                if (pi.last_pos < chunk_pos1 && pi.h_embeds) { pi.h_embeds.reset(); }
             }
         } else {
             impl_->run_layers(tokens.data() + chunk_pos0, last_len, chunk_pos0, timing, nullptr,
@@ -3768,6 +3960,7 @@ VisionPrefillResult MuseGlimmerRunner::prefill_multimodal_cached(
             impl_->append_dflash2_context(tap_off, take_cnt, take_begin);
         }
     }
+    res.vision_ms = vis_ms;
 
     // Run LM head for final token & save live_last_x
     const half* last_x   = impl_->d_x_scaled + static_cast<std::int64_t>(last_len - 1) * Cfg::kHidden;
@@ -3793,7 +3986,8 @@ VisionPrefillResult MuseGlimmerRunner::prefill_multimodal_cached(
     res.next_token       = next_tok;
     res.cached_tokens    = best_lcp;
     res.prefilled_tokens = delta_n;
-    res.prefill_ms       = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
+    res.prefill_ms       = std::max(
+        0.0, std::chrono::duration<double, std::milli>(Clock::now() - tp0).count() - vis_ms);
     if (best_lcp > 0) {
         impl_->cache_stats.hits_partial++;
     } else {
@@ -5216,19 +5410,23 @@ int MuseGlimmerRunner::batch_open_slot(const std::vector<std::int32_t>& tokens,
             cudaMemcpyHostToDevice, d.device.stream));
     }
 
-    // 2. Encode ONLY images whose `<|patch|>` tokens overlap [cached_toks, prompt_n) via Vision + LRU!
+    // 2. Record uncached images whose `<|patch|>` tokens overlap [cached_toks, prompt_n).
+    //    Images are encoded lazily (one per scheduler turn) when prefill reaches them, keeping
+    //    results in host RAM and copying only each chunk's rows to the GPU.
     if (expected_vis_tokens > 0 && sl.all_vis_positions.back() >= cached_toks) {
-        const std::size_t vis_bytes =
-            static_cast<std::size_t>(expected_vis_tokens) * Cfg::kHidden * sizeof(half);
-        sl.d_vis_embeds  = std::make_unique<DeviceBuffer>(align_up(vis_bytes, 4096));
-        half* dst_embeds = static_cast<half*>(sl.d_vis_embeds->p);
-        int tok_cursor   = 0;
+        int tok_cursor = 0;
         for (const auto& img : images) {
             const int n_merged     = (img.grid_h * img.grid_w) / 4;
+            const int img_first    = sl.all_vis_positions[tok_cursor];
             const int img_last_pos = sl.all_vis_positions[tok_cursor + n_merged - 1];
             if (img_last_pos >= cached_toks) {
-                d.encode_image_cached(
-                    img, dst_embeds + static_cast<std::size_t>(tok_cursor) * Cfg::kHidden, vis_ms);
+                Impl::PendingSlotImage pi;
+                pi.vis_tok_start = tok_cursor;
+                pi.n_tokens      = n_merged;
+                pi.first_pos     = img_first;
+                pi.last_pos      = img_last_pos;
+                pi.input         = img;
+                sl.pending_images.push_back(std::move(pi));
             }
             tok_cursor += n_merged;
         }
@@ -5259,7 +5457,8 @@ int MuseGlimmerRunner::batch_open_slot(const std::vector<std::int32_t>& tokens,
 
 bool MuseGlimmerRunner::batch_prefill_chunk(int slot_id, int max_chunk_tokens,
                                             std::int32_t& next_token_out,
-                                            bool commit_prompt_prefix) {
+                                            bool commit_prompt_prefix, double* vision_ms_out) {
+    if (vision_ms_out != nullptr) { *vision_ms_out = 0.0; }
     auto& d  = *impl_;
     auto& sl = d.batch_slots.at(static_cast<std::size_t>(slot_id));
     if (!sl.in_use) { throw std::logic_error("batch_prefill_chunk: slot not in use"); }
@@ -5331,7 +5530,40 @@ bool MuseGlimmerRunner::batch_prefill_chunk(int slot_id, int max_chunk_tokens,
         chunk_len = 16;
     }
     const int chunk_pos0 = sl.prefilled_len;
+    // Cap chunks containing vision tokens to 4096 so the temporary H2D vision buffer stays <= 52 MiB.
+    if (!sl.pending_images.empty() && chunk_len > 4096) {
+        for (const auto& pi : sl.pending_images) {
+            if (pi.last_pos >= chunk_pos0 && pi.first_pos < chunk_pos0 + chunk_len) {
+                chunk_len = 4096;
+                break;
+            }
+        }
+    }
     const int chunk_pos1 = chunk_pos0 + chunk_len;
+
+    // Lazy per-image vision encoding: if any image overlapping [chunk_pos0, chunk_pos1) is not
+    // yet encoded, check the host-RAM LRU cache first (0 ms); on a miss, encode ONE image and
+    // return early so other sessions can decode before the next image or prefill chunk runs.
+    if (!sl.pending_images.empty()) {
+        for (auto& pi : sl.pending_images) {
+            if (pi.last_pos < chunk_pos0 || pi.first_pos >= chunk_pos1 || pi.h_embeds) {
+                continue;
+            }
+            if (auto cached = d.lookup_vision_cache(pi.input)) {
+                pi.h_embeds = std::move(cached);
+                pi.input.pixel_values_f16.clear();
+                pi.input.pixel_values_f16.shrink_to_fit();
+                continue;
+            }
+            double step_vis_ms = 0.0;
+            pi.h_embeds        = d.encode_image_to_host(pi.input, step_vis_ms);
+            pi.input.pixel_values_f16.clear();
+            pi.input.pixel_values_f16.shrink_to_fit();
+            if (vision_ms_out != nullptr) { *vision_ms_out = step_vis_ms; }
+            return false;
+        }
+    }
+
     constexpr int kPeriodicSnapTokens = 16384;
     const bool snap_due = (chunk_pos1 % 64) == 0 && chunk_pos1 < sl.prompt_len &&
                           chunk_pos1 - sl.last_snap_pos >= kPeriodicSnapTokens;
@@ -5373,39 +5605,22 @@ bool MuseGlimmerRunner::batch_prefill_chunk(int slot_id, int max_chunk_tokens,
             if (on) { mg::set_decode_exact_page_budget(saved); }
         }
     } dense_pages{chunk_len <= 16 && d.exact_prompt_tail};
-    // Gather vision embeddings overlapping [chunk_pos0, chunk_pos1) if any
-    const half* vis_slice       = nullptr;
-    const std::int32_t* vis_pos = nullptr;
-    int vis_cnt                 = 0;
-    if (sl.d_vis_embeds && !sl.all_vis_positions.empty()) {
-        std::vector<std::int32_t> local_pos;
-        int first_vi = -1;
-        for (int vi = 0; vi < static_cast<int>(sl.all_vis_positions.size()); ++vi) {
-            const int gp = sl.all_vis_positions[vi];
-            if (gp >= chunk_pos0 && gp < chunk_pos1) {
-                if (first_vi < 0) { first_vi = vi; }
-                local_pos.push_back(gp - chunk_pos0);
-            }
-        }
-        if (!local_pos.empty()) {
-            vis_cnt = static_cast<int>(local_pos.size());
-            std::unique_ptr<DeviceBuffer> tmp_lp;
-            void* lp_ptr = d.vis_lpos_buf ? d.vis_lpos_buf->p : nullptr;
-            if (!d.vis_lpos_buf || vis_cnt * sizeof(std::int32_t) > d.vis_lpos_buf_bytes) {
-                tmp_lp = std::make_unique<DeviceBuffer>(align_up(vis_cnt * sizeof(std::int32_t), 256));
-                lp_ptr = tmp_lp->p;
-            }
-            CUDA_CHECK(cudaMemcpyAsync(lp_ptr, local_pos.data(), vis_cnt * sizeof(std::int32_t),
-                                       cudaMemcpyHostToDevice, d.device.stream));
-            vis_slice = static_cast<const half*>(sl.d_vis_embeds->p) +
-                        static_cast<std::size_t>(first_vi) * Cfg::kHidden;
-            vis_pos = static_cast<const std::int32_t*>(lp_ptr);
-            d.run_layers(sl.tokens.data() + chunk_pos0, chunk_len, chunk_pos0, nullptr, vis_slice,
-                         vis_pos, vis_cnt, force_exact, skip_last_out);
+    // Upload only the vision embedding rows overlapping [chunk_pos0, chunk_pos1) from host RAM
+    if (!sl.pending_images.empty() && !sl.all_vis_positions.empty()) {
+        auto upload =
+            d.upload_chunk_vision(chunk_pos0, chunk_pos1, sl.all_vis_positions, sl.pending_images);
+        if (upload.count > 0) {
+            d.run_layers(sl.tokens.data() + chunk_pos0, chunk_len, chunk_pos0, nullptr,
+                         static_cast<const half*>(upload.d_embeds->p), upload.lpos_dev,
+                         upload.count, force_exact, skip_last_out);
             CUDA_CHECK(cudaStreamSynchronize(d.device.stream));
         } else {
             d.run_layers(sl.tokens.data() + chunk_pos0, chunk_len, chunk_pos0, nullptr, nullptr,
                          nullptr, 0, force_exact, skip_last_out);
+        }
+        // Release host references for images completely consumed by this chunk.
+        for (auto& pi : sl.pending_images) {
+            if (pi.last_pos < chunk_pos1 && pi.h_embeds) { pi.h_embeds.reset(); }
         }
     } else {
         d.run_layers(sl.tokens.data() + chunk_pos0, chunk_len, chunk_pos0, nullptr, nullptr,
@@ -5474,8 +5689,8 @@ bool MuseGlimmerRunner::batch_prefill_chunk(int slot_id, int max_chunk_tokens,
         return false;
     }
 
-    // Prompt complete! Free temporary vision embeddings, save per-slot last_x, run 1-tok LM head!
-    sl.d_vis_embeds.reset();
+    // Prompt complete! Free temporary vision metadata, save per-slot last_x, run 1-tok LM head!
+    sl.pending_images.clear();
     const half* last_x   = d.d_x_scaled + static_cast<std::int64_t>(chunk_len - 1) * Cfg::kHidden;
     const float* last_sx = d.d_inv_sx + (chunk_len - 1);
     CUDA_CHECK(cudaMemcpyAsync(d.d_batch_last_x + static_cast<std::int64_t>(slot_id) * Cfg::kHidden,

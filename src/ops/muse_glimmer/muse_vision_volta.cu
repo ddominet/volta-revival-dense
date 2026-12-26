@@ -23,6 +23,7 @@ using namespace nvcuda;
     do {                                                                                          \
         cudaError_t err__ = (call);                                                               \
         if (err__ != cudaSuccess) {                                                               \
+            (void)cudaGetLastError();                                                             \
             throw std::runtime_error(std::string("MuseVision CUDA error: ") +                     \
                                      cudaGetErrorString(err__));                                  \
         }                                                                                         \

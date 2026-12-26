@@ -112,6 +112,8 @@ const char* resolved_reasoning_effort_name(const RequestLogContext& context) noe
         return "low";
     case ninfer::ReasoningEffort::Medium:
         return "medium";
+    case ninfer::ReasoningEffort::High:
+        return "high";
     case ninfer::ReasoningEffort::XHigh:
         return "xhigh";
     }

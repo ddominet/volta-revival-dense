@@ -109,6 +109,8 @@ const char* reasoning_effort_name(ninfer::ReasoningEffort effort) {
         return "low";
     case ninfer::ReasoningEffort::Medium:
         return "medium";
+    case ninfer::ReasoningEffort::High:
+        return "high";
     case ninfer::ReasoningEffort::XHigh:
         return "xhigh";
     }

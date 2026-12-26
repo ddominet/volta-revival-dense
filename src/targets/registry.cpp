@@ -250,8 +250,9 @@ ConstructedTarget construct_target(const EngineOptions& options, DeviceContext& 
         ropts.max_concurrency = static_cast<int>(options.max_concurrency);
         ropts.enable_dflash2  = (options.purpose == EnginePurpose::Generation) &&
                                 (options.speculative.backend == SpeculativeBackend::DFlash2);
-        ropts.enable_vision   = (options.purpose == EnginePurpose::Generation) &&
-                                options.enable_vision;
+        ropts.enable_vision     = (options.purpose == EnginePurpose::Generation) &&
+                                  options.enable_vision;
+        ropts.media_cache_bytes = options.media_cache_bytes;
         // Volta HMMA.884.F16.F16 (256x128x32 W64x64) prefill GEMMs (measured KLD 0.002 vs FP32
         // accumulate) + FMM-2 long-prompt attention (exact <= 8K and on the final 128 prompt
         // tokens; measured KLD 0.09 at 512K). OSF-MLP is opt-in (see below).

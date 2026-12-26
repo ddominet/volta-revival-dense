@@ -59,6 +59,7 @@ DeviceBuffer::DeviceBuffer(std::size_t size_bytes) : bytes(size_bytes) {
     void* ptr             = nullptr;
     const cudaError_t err = cudaMalloc(&ptr, bytes);
     if (err != cudaSuccess) {
+        (void)cudaGetLastError();
         throw std::runtime_error(cuda_error_message("cudaMalloc failed", err));
     }
     p = ptr;
@@ -87,6 +88,7 @@ void DeviceBuffer::fill(int byte_value) {
     if (bytes == 0) { return; }
     const cudaError_t err = cudaMemset(p, byte_value, bytes);
     if (err != cudaSuccess) {
+        (void)cudaGetLastError();
         throw std::runtime_error(cuda_error_message("cudaMemset failed", err));
     }
 }
@@ -97,12 +99,14 @@ void DeviceBuffer::copy_from_host(const void* source, std::size_t count, std::si
     void* destination     = static_cast<std::uint8_t*>(p) + byte_offset;
     const cudaError_t err = cudaMemcpy(destination, source, count, cudaMemcpyHostToDevice);
     if (err != cudaSuccess) {
+        (void)cudaGetLastError();
         throw std::runtime_error(cuda_error_message("cudaMemcpy host-to-device failed", err));
     }
     // Pageable H2D copies may return before the device transfer completes. Settle the
     // default stream before callers submit consumers on non-blocking streams.
     const cudaError_t settled = cudaStreamSynchronize(nullptr);
     if (settled != cudaSuccess) {
+        (void)cudaGetLastError();
         throw std::runtime_error(
             cuda_error_message("host-to-device copy synchronization failed", settled));
     }
@@ -115,6 +119,7 @@ void DeviceBuffer::copy_to_host(void* destination, std::size_t count,
     const void* source    = static_cast<const std::uint8_t*>(p) + byte_offset;
     const cudaError_t err = cudaMemcpy(destination, source, count, cudaMemcpyDeviceToHost);
     if (err != cudaSuccess) {
+        (void)cudaGetLastError();
         throw std::runtime_error(cuda_error_message("cudaMemcpy device-to-host failed", err));
     }
 }
@@ -146,6 +151,7 @@ DeviceArena::DeviceArena(std::size_t capacity_bytes) {
     void* ptr             = nullptr;
     const cudaError_t err = cudaMalloc(&ptr, capacity_bytes);
     if (err != cudaSuccess) {
+        (void)cudaGetLastError();
         throw std::runtime_error(cuda_error_message("cudaMalloc failed", err));
     }
 
@@ -247,6 +253,7 @@ PinnedHostBuffer::PinnedHostBuffer(std::size_t size_bytes) {
     void* ptr             = nullptr;
     const cudaError_t err = cudaMallocHost(&ptr, size_bytes);
     if (err != cudaSuccess) {
+        (void)cudaGetLastError();
         throw std::runtime_error(cuda_error_message("cudaMallocHost failed", err));
     }
 

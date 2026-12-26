@@ -565,7 +565,17 @@ MediaCacheSummary Engine::media_cache_summary() const {
             if (target_ptr == nullptr) { throw std::logic_error("Engine target is not active"); }
             using Instance = typename std::remove_reference_t<decltype(target_ptr)>::element_type;
             if constexpr (std::is_same_v<Instance, targets::muse_glimmer::MuseGlimmerInstance>) {
-                return MediaCacheSummary{};
+                if (target_ptr->runner == nullptr) { return MediaCacheSummary{}; }
+                const auto vs = target_ptr->runner->vision_cache_stats();
+                MediaCacheSummary out;
+                out.capacity_bytes    = vs.capacity_bytes;
+                out.retained_bytes    = vs.retained_bytes;
+                out.entries           = vs.entries;
+                out.hits              = vs.hits;
+                out.misses            = vs.misses;
+                out.evictions         = vs.evictions;
+                out.oversize_bypasses = vs.oversize_bypass;
+                return out;
             } else {
                 return target_ptr->loaded->frontend.media_cache_summary();
             }

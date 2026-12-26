@@ -281,6 +281,7 @@ void MuseGlimmerCore::worker_loop() {
         Clock::time_point t_pf0;
         Clock::time_point t_gen0;
         double pf_total_ms      = 0.0;
+        double vision_ms        = 0.0;
         GenerationResult result;
         std::unique_ptr<MuseStreamDecoder> decoder;
         std::unordered_map<TokenId, int> token_counts;
@@ -397,17 +398,21 @@ void MuseGlimmerCore::worker_loop() {
     };
 
     auto finalize_session = [&](ActiveSession& s) {
-        if (s.decoder != nullptr) {
-            s.deltas.clear();
-            s.decoder->finish(s.deltas);
-            sink_call(s, [&](OutputSink& sink) {
-                for (auto& d : s.deltas) { sink.publish(std::move(d)); }
-            });
-            s.result.content         = s.decoder->content();
-            s.result.reasoning       = s.decoder->reasoning();
-            s.result.tool_calls      = s.decoder->tool_calls();
-            s.result.tool_call_parse = s.decoder->tool_call_diagnostics();
-            s.result.reasoning_tokens = s.decoder->reasoning_tokens();
+        if (s.decoder != nullptr && !s.error) {
+            try {
+                s.deltas.clear();
+                s.decoder->finish(s.deltas);
+                sink_call(s, [&](OutputSink& sink) {
+                    for (auto& d : s.deltas) { sink.publish(std::move(d)); }
+                });
+                s.result.content          = s.decoder->content();
+                s.result.reasoning        = s.decoder->reasoning();
+                s.result.tool_calls       = s.decoder->tool_calls();
+                s.result.tool_call_parse  = s.decoder->tool_call_diagnostics();
+                s.result.reasoning_tokens = s.decoder->reasoning_tokens();
+            } catch (...) {
+                if (!s.error) { s.error = std::current_exception(); }
+            }
         }
         if (s.slot_id >= 0) {
             try {
@@ -529,6 +534,7 @@ void MuseGlimmerCore::worker_loop() {
                 s.t_pf0             = Clock::now();
                 s.result.prompt     = s.req->prompt_summary;
                 s.result.timings.prepare_seconds    = s.req->prepare_seconds;
+                s.vision_ms                         = info.vision_ms;
                 s.result.timings.vision_seconds     = info.vision_ms / 1000.0;
                 s.result.thinking.configured_budget = s.req->resolved.execution.thinking.budget;
                 if (!s.req->prepared.images.empty()) { s.result.prompt.has_media = true; }
@@ -537,7 +543,8 @@ void MuseGlimmerCore::worker_loop() {
                     (info.cached_tokens == 0) ? PrefixReusePath::Root
                                               : PrefixReusePath::SharedStablePrefix;
                 s.decoder = std::make_unique<MuseStreamDecoder>(
-                    frontend, s.req->resolved.output.raw, s.req->prepared.starts_in_content);
+                    frontend, s.req->resolved.output.raw, s.req->prepared.starts_in_content,
+                    s.req->prepared.string_params_by_tool);
                 const auto seed = s.req->resolved.execution.sampling.seed;
                 s.rng.seed(seed != 0 ? seed : (0x9e3779b97f4a7c15ULL ^ static_cast<std::uint64_t>(sid)));
 
@@ -563,6 +570,7 @@ void MuseGlimmerCore::worker_loop() {
                 active.push_back(std::move(s));
                 sid = -1; // owned by the active session now
             } catch (...) {
+                (void)cudaGetLastError();
                 if (sid >= 0) {
                     try {
                         runner.batch_close_slot(sid, false);
@@ -643,23 +651,30 @@ void MuseGlimmerCore::worker_loop() {
             try {
                 const int slice = has_decoding ? kSharedSlice : runner.options().prefill_chunk;
                 std::int32_t first_greedy = -1;
+                double step_vis_ms        = 0.0;
                 const auto t_chunk0       = Clock::now();
-                const bool done =
-                    runner.batch_prefill_chunk(s.slot_id, slice, first_greedy, s.allow_cache);
+                const bool done = runner.batch_prefill_chunk(
+                    s.slot_id, slice, first_greedy, s.allow_cache, &step_vis_ms);
+                const bool encoded_image = (step_vis_ms > 0.0);
+                if (encoded_image) {
+                    s.vision_ms += step_vis_ms;
+                    s.result.timings.vision_seconds = s.vision_ms / 1000.0;
+                }
                 refresh_trace();
                 if (trace_on) {
-                    std::fprintf(stderr, "SCHED chunk slot=%d slice=%d short=%d dec=%d ms=%.1f credit_before=%.1f\n",
+                    std::fprintf(stderr, "SCHED chunk slot=%d slice=%d short=%d dec=%d vis=%d ms=%.1f credit_before=%.1f\n",
                                  s.slot_id, slice, is_short_pf ? 1 : 0, has_decoding ? 1 : 0,
+                                 encoded_image ? 1 : 0,
                                  std::chrono::duration<double, std::milli>(Clock::now() - t_chunk0).count(),
                                  decode_credit_ms);
                 }
-                if (!is_short_pf && !done) {
+                if (!encoded_image && !is_short_pf && !done) {
                     // A non-final chunk processed exactly `slice` tokens (the final one may be short).
                     const double ms =
                         std::chrono::duration<double, std::milli>(Clock::now() - t_chunk0).count();
                     long_chunk_ms_per_tok = ms / static_cast<double>(slice);
                 }
-                if (!is_short_pf && has_decoding && share_pct > 0.0) {
+                if ((encoded_image || !is_short_pf) && has_decoding && share_pct > 0.0) {
                     const double chunk_ms =
                         std::chrono::duration<double, std::milli>(Clock::now() - t_chunk0).count();
                     decode_credit_ms = std::min(
@@ -668,11 +683,13 @@ void MuseGlimmerCore::worker_loop() {
                 }
                 if (done) {
                     const auto now = Clock::now();
-                    s.pf_total_ms =
+                    const double wall_ms =
                         std::chrono::duration<double, std::milli>(now - s.t_pf0).count();
+                    s.pf_total_ms                        = std::max(0.0, wall_ms - s.vision_ms);
+                    s.result.timings.vision_seconds      = s.vision_ms / 1000.0;
                     s.result.timings.prefill_seconds     = s.pf_total_ms / 1000.0;
-                    s.result.timings.prompt_wall_seconds = s.pf_total_ms / 1000.0;
-                    s.result.timings.first_token_seconds = s.pf_total_ms / 1000.0;
+                    s.result.timings.prompt_wall_seconds = wall_ms / 1000.0;
+                    s.result.timings.first_token_seconds = wall_ms / 1000.0;
                     {
                         std::lock_guard<std::mutex> lk(mu_);
                         stats_.computed_prefill_tokens += static_cast<std::uint64_t>(
@@ -684,7 +701,7 @@ void MuseGlimmerCore::worker_loop() {
                             .total_prompt_tokens     = s.req->prompt_summary.prompt_tokens,
                             .reused_prompt_tokens    = s.result.reused_prompt_tokens,
                             .processed_prompt_tokens = s.req->prompt_summary.prompt_tokens,
-                            .elapsed_ns = static_cast<std::uint64_t>(s.pf_total_ms * 1.0e6),
+                            .elapsed_ns = static_cast<std::uint64_t>(wall_ms * 1.0e6),
                         });
                     }
                     s.prefill_done = true;
@@ -709,7 +726,9 @@ void MuseGlimmerCore::worker_loop() {
                         emit_token(s, first_tok);
                     }
                 }
+                if (encoded_image) { break; } // One image per scheduler turn so decoders keep running
             } catch (...) {
+                (void)cudaGetLastError();
                 const auto err = std::current_exception();
                 if (s.slot_id >= 0) {
                     try {
@@ -849,6 +868,7 @@ void MuseGlimmerCore::worker_loop() {
         } catch (...) {
             // An engine error in a shared round (e.g. KV pool exhausted) fails the sessions of
             // that round only; their slots are released without committing KV to the cache.
+            (void)cudaGetLastError();
             const auto err = std::current_exception();
             for (int idx : dec_indices) { fail_session(active[idx], err, /*keep_cache=*/false); }
         }
@@ -978,7 +998,8 @@ GenerationResult MuseGlimmerCore::execute_request_single(
     const bool greedy = (samp.temperature <= 0.0f && samp.presence_penalty == 0.0f &&
                          samp.frequency_penalty == 0.0f);
 
-    MuseStreamDecoder decoder(frontend, resolved.output.raw, prepared.starts_in_content);
+    MuseStreamDecoder decoder(frontend, resolved.output.raw, prepared.starts_in_content,
+                              prepared.string_params_by_tool);
     std::vector<OutputDelta> deltas;
     std::unordered_map<TokenId, int> token_counts;
     std::mt19937_64 rng(samp.seed != 0 ? samp.seed : 0x9e3779b97f4a7c15ULL);

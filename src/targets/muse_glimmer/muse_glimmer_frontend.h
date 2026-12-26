@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ninfer::targets::muse_glimmer {
@@ -61,11 +62,15 @@ private:
     std::uint64_t mask_       = 0;
 };
 
+using ToolStringParamMap = std::unordered_map<std::string, std::unordered_set<std::string>>;
+
 struct MusePreparedPrompt {
     std::vector<TokenId> token_ids;
     std::vector<VisionImageInput> images;
     bool starts_in_content = false; // true when prompt ends with `<|start|>assistant to=user<|message|>`
     bool allow_prefix_identity = true;
+    // Tool name -> parameter names declared as `"type": "string"` in the tool's JSONSchema.
+    ToolStringParamMap string_params_by_tool;
 };
 
 class MuseGlimmerFrontend {
@@ -110,7 +115,7 @@ private:
 class MuseStreamDecoder {
 public:
     MuseStreamDecoder(const MuseGlimmerFrontend& frontend, bool raw_output,
-                      bool starts_in_content);
+                      bool starts_in_content, ToolStringParamMap string_params = {});
 
     // Feeds one generated token. Appends any newly ready streaming deltas to `deltas_out`.
     // Returns true if a model EOS/EOT stop token was reached.
@@ -141,11 +146,12 @@ private:
     void emit_utf8_safe(OutputChannel ch, std::string_view raw_bytes,
                         std::vector<OutputDelta>& deltas_out);
     void flush_utf8_pending(OutputChannel ch, std::vector<OutputDelta>& deltas_out);
-    void parse_atem_buffer();
+    void parse_atem_buffer(bool message_complete);
 
     const MuseGlimmerFrontend& frontend_;
     bool raw_output_ = false;
     State state_     = State::ExpectHeader;
+    ToolStringParamMap string_params_;
     std::string header_buf_;
     std::string pending_utf8_;
     std::string tool_buf_;
