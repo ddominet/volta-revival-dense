@@ -2791,11 +2791,12 @@ struct MuseGlimmerRunner::Impl {
         fmm_graph_indexed_end = -1;
     }
 
-    void run_layers_device(int num_tokens, int max_kv_full, int max_kv_sliding,
+    bool run_layers_device(int num_tokens, int max_kv_full, int max_kv_sliding,
                            StepTiming* timing, const half* vis_embeds_dev = nullptr,
                            const std::int32_t* vis_pos_dev = nullptr, int num_vis = 0,
                            int chunk_start_pos = -1, bool force_exact_full = false,
-                           bool use_fmm_decode = false, bool skip_last_layer_out = false) {
+                           bool use_fmm_decode = false, bool skip_last_layer_out = false,
+                           const std::function<bool()>& is_cancelled = {}) {
         const bool prof = (timing != nullptr && opts.profile_layers);
         auto mark_a     = [&]() {
             if (prof) CUDA_CHECK(cudaEventRecord(ev.a, device.stream));
@@ -2845,6 +2846,17 @@ struct MuseGlimmerRunner::Impl {
 
         // 52 transformer blocks
         for (int l = 0; l < Cfg::kLayers; ++l) {
+            // For wide chunks (> 4096 tokens, e.g. 16K taking ~10s on V100), poll cancellation
+            // every 13 layers (~2.4s) so a disconnected client aborts promptly without shrinking
+            // the chunk size or regressing peak prefill throughput.
+            if (is_cancelled && num_tokens > 4096 && l > 0 && (l % 13) == 0) {
+                CUDA_CHECK(cudaStreamSynchronize(device.stream));
+                if (is_cancelled()) {
+                    if (use_dual_stream) { CUDA_CHECK(cudaStreamSynchronize(dequant_stream)); }
+                    fmm_owner_slot = -1;
+                    return false;
+                }
+            }
             const auto& lw       = layers[l];
             const bool is_full   = Cfg::is_full_attention(l);
             const mg::SlidingKvLayer* skv = is_full ? nullptr : &sliding_kv[Cfg::sliding_layer_index(l)];
@@ -3130,6 +3142,7 @@ struct MuseGlimmerRunner::Impl {
                 }
             }
         }
+        return true;
     }
 
     // Writes the KV of layers [split, 52) for the current chunk from the hidden state entering `split`.
@@ -3162,10 +3175,11 @@ struct MuseGlimmerRunner::Impl {
         }
     }
 
-    void run_layers(const std::int32_t* h_tokens, int num_tokens, int start_pos,
+    bool run_layers(const std::int32_t* h_tokens, int num_tokens, int start_pos,
                     StepTiming* timing, const half* vis_embeds_dev = nullptr,
                     const std::int32_t* vis_pos_dev = nullptr, int num_vis = 0,
-                    bool force_exact_full = false, bool skip_last_layer_out = false) {
+                    bool force_exact_full = false, bool skip_last_layer_out = false,
+                    const std::function<bool()>& is_cancelled = {}) {
         if (start_pos + num_tokens > opts.max_context) {
             throw std::invalid_argument("Sequence exceeds configured max_context");
         }
@@ -3180,9 +3194,9 @@ struct MuseGlimmerRunner::Impl {
         const int end_pos        = start_pos + num_tokens;
         const int max_kv_full    = end_pos;
         const int max_kv_sliding = std::min(end_pos, Cfg::kSlidingWindow);
-        run_layers_device(num_tokens, max_kv_full, max_kv_sliding, timing, vis_embeds_dev,
-                          vis_pos_dev, num_vis, start_pos, force_exact_full,
-                          /*use_fmm_decode=*/false, skip_last_layer_out);
+        return run_layers_device(num_tokens, max_kv_full, max_kv_sliding, timing, vis_embeds_dev,
+                                 vis_pos_dev, num_vis, start_pos, force_exact_full,
+                                 /*use_fmm_decode=*/false, skip_last_layer_out, is_cancelled);
     }
 
     static int lcp_len(const std::vector<std::int32_t>& a,
@@ -3560,13 +3574,45 @@ void MuseGlimmerRunner::set_prefill_mode(int gemm_tile_mode, int cuda_core_pct, 
 }
 
 std::int32_t MuseGlimmerRunner::prefill(const std::vector<std::int32_t>& tokens, int start_pos,
-                                        StepTiming* timing) {
+                                        StepTiming* timing,
+                                        const std::function<bool()>& is_cancelled,
+                                        int* prefilled_out) {
     if (tokens.empty()) { throw std::invalid_argument("prefill: empty tokens"); }
     const auto t0      = Clock::now();
     const int n        = static_cast<int>(tokens.size());
     const int end_pos  = start_pos + n;
     const int df_start = std::max(start_pos, end_pos - DfCfg::kSlidingWindow);
     int last_len = 0;
+
+    auto abort_cancelled = [&](int completed, bool invalidate_live) -> std::int32_t {
+        if (invalidate_live) {
+            impl_->live_tokens.clear();
+            impl_->live_vision_hash   = 0;
+            impl_->live_next_token    = -1;
+            impl_->live_dflash_synced = false;
+        } else if (completed > 0) {
+            CUDA_CHECK(cudaStreamSynchronize(impl_->device.stream));
+            if (start_pos == 0) {
+                impl_->live_tokens.assign(tokens.begin(), tokens.begin() + completed);
+                impl_->live_vision_hash = 0;
+            } else if (start_pos <= static_cast<int>(impl_->live_tokens.size())) {
+                impl_->live_tokens.resize(start_pos);
+                impl_->live_tokens.insert(impl_->live_tokens.end(), tokens.begin(),
+                                          tokens.begin() + completed);
+            } else {
+                impl_->live_tokens.clear();
+                impl_->live_vision_hash = 0;
+            }
+            impl_->live_next_token    = -1;
+            impl_->live_dflash_synced = false;
+        }
+        if (prefilled_out != nullptr) { *prefilled_out = completed; }
+        if (timing) {
+            timing->total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        }
+        return -1;
+    };
+
     // For tiny multi-turn deltas (17..64 tokens) over long context, chunking by 8 routes through
     // our 80-SM Split-K FlashDecoding + HMMA small-T kernels (2x-4x faster TTFT than 4-CTA prefill!).
     const int eff_chunk =
@@ -3582,14 +3628,18 @@ std::int32_t MuseGlimmerRunner::prefill(const std::vector<std::int32_t>& tokens,
     auto& ridge        = impl_->ridge;
     const int fill_end = std::max(0, ridge.fill_end(start_pos, end_pos) - start_pos);
     for (int off = 0; off < body_end; off += last_len) {
+        if (is_cancelled && is_cancelled()) { return abort_cancelled(off, false); }
         last_len = std::min(eff_chunk, body_end - off);
         if (off < fill_end) { last_len = std::min(last_len, fill_end - off); }
         const int chunk_pos0 = start_pos + off;
         const int chunk_pos1 = chunk_pos0 + last_len;
         ridge.filling        = off < fill_end;
-        impl_->run_layers(tokens.data() + off, last_len, chunk_pos0, timing, nullptr, nullptr, 0,
-                          false, /*skip_last_layer_out=*/off + last_len < n);
-        ridge.filling = false;
+        const bool chunk_ok  = impl_->run_layers(tokens.data() + off, last_len, chunk_pos0, timing,
+                                                 nullptr, nullptr, 0, false,
+                                                 /*skip_last_layer_out=*/off + last_len < n,
+                                                 is_cancelled);
+        ridge.filling        = false;
+        if (!chunk_ok) { return abort_cancelled(off, /*invalidate_live=*/true); }
         if (ridge.capturing && last_len > 16) { ridge.cap_rows += last_len; }
         if (impl_->dflash_loaded && chunk_pos1 > df_start) {
             const int take_begin = std::max(chunk_pos0, df_start);
@@ -3598,13 +3648,21 @@ std::int32_t MuseGlimmerRunner::prefill(const std::vector<std::int32_t>& tokens,
             const int take_cnt   = chunk_pos1 - take_begin;
             impl_->append_dflash2_context(tap_off, take_cnt, take_begin);
         }
+        // When cancellation is wired, finish this chunk on the GPU before polling for the next
+        // chunk so the host does not enqueue the entire prompt ahead of a client disconnect.
+        if (is_cancelled && (off + last_len < n)) {
+            CUDA_CHECK(cudaStreamSynchronize(impl_->device.stream));
+        }
     }
     if (split_exact_tail) {
+        if (is_cancelled && is_cancelled()) { return abort_cancelled(body_end, false); }
         last_len             = n - body_end;
         const int chunk_pos0 = start_pos + body_end;
         const int chunk_pos1 = chunk_pos0 + last_len;
-        impl_->run_layers(tokens.data() + body_end, last_len, chunk_pos0, timing, nullptr, nullptr,
-                          0, true);
+        if (!impl_->run_layers(tokens.data() + body_end, last_len, chunk_pos0, timing, nullptr,
+                               nullptr, 0, true, false, is_cancelled)) {
+            return abort_cancelled(body_end, /*invalidate_live=*/true);
+        }
         if (impl_->dflash_loaded && chunk_pos1 > df_start) {
             const int take_begin = std::max(chunk_pos0, df_start);
             const int tap_base   = chunk_pos1 - std::min(last_len, DfCfg::kSlidingWindow);
@@ -3666,22 +3724,29 @@ std::int32_t MuseGlimmerRunner::prefill(const std::vector<std::int32_t>& tokens,
     }
     impl_->live_next_token    = next_tok;
     impl_->live_dflash_synced = impl_->dflash_loaded;
+    if (prefilled_out != nullptr) { *prefilled_out = n; }
 
     if (timing) { timing->total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
     return next_tok;
 }
 
 CachedPrefillResult MuseGlimmerRunner::prefill_cached(const std::vector<std::int32_t>& tokens,
-                                                      bool auto_checkpoint, StepTiming* timing) {
+                                                      bool auto_checkpoint, StepTiming* timing,
+                                                      const std::function<bool()>& is_cancelled) {
     if (tokens.empty()) { throw std::invalid_argument("prefill_cached: empty tokens"); }
     const auto t0 = Clock::now();
     CachedPrefillResult res;
+    if (is_cancelled && is_cancelled()) {
+        res.cancelled = true;
+        res.total_ms  = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        return res;
+    }
     const int target_n = static_cast<int>(tokens.size());
 
     // 1. Evaluate live KV state reuse (0 bytes copied!)
     int best_lcp      = 0;
     int best_slot_idx = -1; // -1 = live state, >=0 = saved VRAM prefix slot
-    if (impl_->live_vision_hash == 0) {
+    if (impl_->live_vision_hash == 0 && (!impl_->dflash_loaded || impl_->live_dflash_synced)) {
         const int live_n   = static_cast<int>(impl_->live_tokens.size());
         const int lcp_live = Impl::lcp_len(impl_->live_tokens, tokens);
         const bool live_ok =
@@ -3736,30 +3801,38 @@ CachedPrefillResult MuseGlimmerRunner::prefill_cached(const std::vector<std::int
         // Re-score only the final 1 token to obtain exact next_token + last_x!
         const auto tp0 = Clock::now();
         std::vector<std::int32_t> tail(1, tokens.back());
-        res.next_token       = prefill(tail, target_n - 1, timing);
+        int prefilled_n      = 0;
+        res.next_token       = prefill(tail, target_n - 1, timing, is_cancelled, &prefilled_n);
         res.prefill_ms       = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
         res.cached_tokens    = target_n - 1;
-        res.prefilled_tokens = 1;
-        impl_->cache_stats.hits_partial++;
-        impl_->cache_stats.tokens_saved += static_cast<std::size_t>(target_n - 1);
-        impl_->cache_stats.tokens_prefilled += 1;
+        res.prefilled_tokens = prefilled_n;
+        res.cancelled        = (res.next_token < 0);
+        if (!res.cancelled) {
+            impl_->cache_stats.hits_partial++;
+            impl_->cache_stats.tokens_saved += static_cast<std::size_t>(target_n - 1);
+        }
+        impl_->cache_stats.tokens_prefilled += static_cast<std::size_t>(prefilled_n);
     } else {
         const auto tp0 = Clock::now();
         std::vector<std::int32_t> delta(tokens.begin() + best_lcp, tokens.end());
-        res.next_token       = prefill(delta, best_lcp, timing);
+        int prefilled_n      = 0;
+        res.next_token       = prefill(delta, best_lcp, timing, is_cancelled, &prefilled_n);
         res.prefill_ms       = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
         res.cached_tokens    = best_lcp;
-        res.prefilled_tokens = static_cast<int>(delta.size());
-        if (best_lcp > 0) {
-            impl_->cache_stats.hits_partial++;
-        } else {
-            impl_->cache_stats.misses++;
+        res.prefilled_tokens = prefilled_n;
+        res.cancelled        = (res.next_token < 0);
+        if (!res.cancelled) {
+            if (best_lcp > 0) {
+                impl_->cache_stats.hits_partial++;
+            } else {
+                impl_->cache_stats.misses++;
+            }
+            impl_->cache_stats.tokens_saved += static_cast<std::size_t>(best_lcp);
         }
-        impl_->cache_stats.tokens_saved += static_cast<std::size_t>(best_lcp);
-        impl_->cache_stats.tokens_prefilled += delta.size();
+        impl_->cache_stats.tokens_prefilled += static_cast<std::size_t>(prefilled_n);
     }
 
-    if (auto_checkpoint && target_n >= 64) { impl_->save_live_checkpoint(); }
+    if (!res.cancelled && auto_checkpoint && target_n >= 64) { impl_->save_live_checkpoint(); }
     res.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     return res;
 }
@@ -3773,10 +3846,11 @@ VisionCacheStats MuseGlimmerRunner::vision_cache_stats() const noexcept {
 
 VisionPrefillResult MuseGlimmerRunner::prefill_multimodal_cached(
     const std::vector<std::int32_t>& tokens, const std::vector<VisionImageInput>& images,
-    bool auto_checkpoint, StepTiming* timing) {
+    bool auto_checkpoint, StepTiming* timing, const std::function<bool()>& is_cancelled) {
     VisionPrefillResult res;
     if (images.empty()) {
-        static_cast<CachedPrefillResult&>(res) = prefill_cached(tokens, auto_checkpoint, timing);
+        static_cast<CachedPrefillResult&>(res) =
+            prefill_cached(tokens, auto_checkpoint, timing, is_cancelled);
         return res;
     }
     if (!impl_->vision_loaded) {
@@ -3822,7 +3896,7 @@ VisionPrefillResult MuseGlimmerRunner::prefill_multimodal_cached(
     //    we skip BOTH the 50-layer Vision Tower AND the image prefill completely (0.00 ms vision)!
     int best_lcp      = 0;
     int best_slot_idx = -1;
-    if (impl_->live_vision_hash == vis_hash) {
+    if (impl_->live_vision_hash == vis_hash && (!impl_->dflash_loaded || impl_->live_dflash_synced)) {
         const int live_n   = static_cast<int>(impl_->live_tokens.size());
         const int lcp_live = Impl::lcp_len(impl_->live_tokens, tokens);
         const bool live_ok =
@@ -3909,8 +3983,34 @@ VisionPrefillResult MuseGlimmerRunner::prefill_multimodal_cached(
             ? 8
             : impl_->opts.prefill_chunk;
 
+    auto abort_mm_cancelled = [&](int completed, bool invalidate_live) -> VisionPrefillResult {
+        if (invalidate_live) {
+            impl_->live_tokens.clear();
+            impl_->live_next_token    = -1;
+            impl_->live_dflash_synced = false;
+            impl_->live_vision_hash   = 0;
+        } else if (completed > 0) {
+            CUDA_CHECK(cudaStreamSynchronize(impl_->device.stream));
+            impl_->live_tokens.assign(tokens.begin(), tokens.begin() + best_lcp + completed);
+            impl_->live_next_token    = -1;
+            impl_->live_dflash_synced = false;
+            impl_->live_vision_hash   = vis_hash;
+        }
+        res.cancelled        = true;
+        res.next_token       = -1;
+        res.cached_tokens    = best_lcp;
+        res.prefilled_tokens = completed;
+        res.vision_ms        = vis_ms;
+        res.prefill_ms       = std::max(
+            0.0, std::chrono::duration<double, std::milli>(Clock::now() - tp0).count() - vis_ms);
+        res.total_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        impl_->cache_stats.tokens_prefilled += static_cast<std::size_t>(completed);
+        return res;
+    };
+
     int last_len = 0;
     for (int off = 0; off < delta_n; off += last_len) {
+        if (is_cancelled && is_cancelled()) { return abort_mm_cancelled(off, false); }
         last_len             = std::min(eff_chunk, delta_n - off);
         const int chunk_pos0 = best_lcp + off;
         if (need_vision && last_len > 4096) {
@@ -3922,34 +4022,47 @@ VisionPrefillResult MuseGlimmerRunner::prefill_multimodal_cached(
             }
         }
         const int chunk_pos1 = chunk_pos0 + last_len;
+        bool synced_chunk    = false;
 
         if (need_vision) {
             for (auto& pi : pending_images) {
                 if (pi.last_pos < chunk_pos0 || pi.first_pos >= chunk_pos1) { continue; }
                 if (!pi.h_embeds) {
+                    if (is_cancelled && is_cancelled()) { return abort_mm_cancelled(off, false); }
                     pi.h_embeds = impl_->encode_image_to_host(pi.input, vis_ms);
                     pi.input.pixel_values_f16.clear();
                     pi.input.pixel_values_f16.shrink_to_fit();
                 }
             }
+            if (is_cancelled && is_cancelled()) { return abort_mm_cancelled(off, false); }
             auto upload =
                 impl_->upload_chunk_vision(chunk_pos0, chunk_pos1, all_vis_positions, pending_images);
             if (upload.count > 0) {
-                impl_->run_layers(tokens.data() + chunk_pos0, last_len, chunk_pos0, timing,
-                                  static_cast<const half*>(upload.d_embeds->p), upload.lpos_dev,
-                                  upload.count, false,
-                                  /*skip_last_layer_out=*/off + last_len < delta_n);
+                if (!impl_->run_layers(tokens.data() + chunk_pos0, last_len, chunk_pos0, timing,
+                                       static_cast<const half*>(upload.d_embeds->p),
+                                       upload.lpos_dev, upload.count, false,
+                                       /*skip_last_layer_out=*/off + last_len < delta_n,
+                                       is_cancelled)) {
+                    return abort_mm_cancelled(off, /*invalidate_live=*/true);
+                }
                 CUDA_CHECK(cudaStreamSynchronize(impl_->device.stream));
+                synced_chunk = true;
             } else {
-                impl_->run_layers(tokens.data() + chunk_pos0, last_len, chunk_pos0, timing,
-                                  nullptr, nullptr, 0, false, off + last_len < delta_n);
+                if (!impl_->run_layers(tokens.data() + chunk_pos0, last_len, chunk_pos0, timing,
+                                       nullptr, nullptr, 0, false, off + last_len < delta_n,
+                                       is_cancelled)) {
+                    return abort_mm_cancelled(off, /*invalidate_live=*/true);
+                }
             }
             for (auto& pi : pending_images) {
                 if (pi.last_pos < chunk_pos1 && pi.h_embeds) { pi.h_embeds.reset(); }
             }
         } else {
-            impl_->run_layers(tokens.data() + chunk_pos0, last_len, chunk_pos0, timing, nullptr,
-                              nullptr, 0, false, off + last_len < delta_n);
+            if (!impl_->run_layers(tokens.data() + chunk_pos0, last_len, chunk_pos0, timing,
+                                   nullptr, nullptr, 0, false, off + last_len < delta_n,
+                                   is_cancelled)) {
+                return abort_mm_cancelled(off, /*invalidate_live=*/true);
+            }
         }
 
         if (impl_->dflash_loaded && chunk_pos1 > df_start) {
@@ -3958,6 +4071,9 @@ VisionPrefillResult MuseGlimmerRunner::prefill_multimodal_cached(
             const int tap_off    = take_begin - tap_base;
             const int take_cnt   = chunk_pos1 - take_begin;
             impl_->append_dflash2_context(tap_off, take_cnt, take_begin);
+        }
+        if (is_cancelled && !synced_chunk && (off + last_len < delta_n)) {
+            CUDA_CHECK(cudaStreamSynchronize(impl_->device.stream));
         }
     }
     res.vision_ms = vis_ms;
@@ -5457,11 +5573,18 @@ int MuseGlimmerRunner::batch_open_slot(const std::vector<std::int32_t>& tokens,
 
 bool MuseGlimmerRunner::batch_prefill_chunk(int slot_id, int max_chunk_tokens,
                                             std::int32_t& next_token_out,
-                                            bool commit_prompt_prefix, double* vision_ms_out) {
+                                            bool commit_prompt_prefix, double* vision_ms_out,
+                                            const std::function<bool()>& is_cancelled,
+                                            bool* cancelled_out) {
     if (vision_ms_out != nullptr) { *vision_ms_out = 0.0; }
+    if (cancelled_out != nullptr) { *cancelled_out = false; }
     auto& d  = *impl_;
     auto& sl = d.batch_slots.at(static_cast<std::size_t>(slot_id));
     if (!sl.in_use) { throw std::logic_error("batch_prefill_chunk: slot not in use"); }
+    if (is_cancelled && is_cancelled()) {
+        if (cancelled_out != nullptr) { *cancelled_out = true; }
+        return false;
+    }
     if (!d.ridge_capture_path.empty()) {
         const std::string go = d.ridge_capture_path + ".go";
         if (std::filesystem::exists(go)) {
@@ -5606,28 +5729,37 @@ bool MuseGlimmerRunner::batch_prefill_chunk(int slot_id, int max_chunk_tokens,
         }
     } dense_pages{chunk_len <= 16 && d.exact_prompt_tail};
     // Upload only the vision embedding rows overlapping [chunk_pos0, chunk_pos1) from host RAM
+    bool chunk_ok = true;
     if (!sl.pending_images.empty() && !sl.all_vis_positions.empty()) {
         auto upload =
             d.upload_chunk_vision(chunk_pos0, chunk_pos1, sl.all_vis_positions, sl.pending_images);
         if (upload.count > 0) {
-            d.run_layers(sl.tokens.data() + chunk_pos0, chunk_len, chunk_pos0, nullptr,
-                         static_cast<const half*>(upload.d_embeds->p), upload.lpos_dev,
-                         upload.count, force_exact, skip_last_out);
-            CUDA_CHECK(cudaStreamSynchronize(d.device.stream));
+            chunk_ok = d.run_layers(sl.tokens.data() + chunk_pos0, chunk_len, chunk_pos0, nullptr,
+                                    static_cast<const half*>(upload.d_embeds->p), upload.lpos_dev,
+                                    upload.count, force_exact, skip_last_out, is_cancelled);
+            if (chunk_ok) { CUDA_CHECK(cudaStreamSynchronize(d.device.stream)); }
         } else {
-            d.run_layers(sl.tokens.data() + chunk_pos0, chunk_len, chunk_pos0, nullptr, nullptr,
-                         nullptr, 0, force_exact, skip_last_out);
+            chunk_ok = d.run_layers(sl.tokens.data() + chunk_pos0, chunk_len, chunk_pos0, nullptr,
+                                    nullptr, nullptr, 0, force_exact, skip_last_out, is_cancelled);
         }
         // Release host references for images completely consumed by this chunk.
-        for (auto& pi : sl.pending_images) {
-            if (pi.last_pos < chunk_pos1 && pi.h_embeds) { pi.h_embeds.reset(); }
+        if (chunk_ok) {
+            for (auto& pi : sl.pending_images) {
+                if (pi.last_pos < chunk_pos1 && pi.h_embeds) { pi.h_embeds.reset(); }
+            }
         }
     } else {
-        d.run_layers(sl.tokens.data() + chunk_pos0, chunk_len, chunk_pos0, nullptr, nullptr,
-                     nullptr, 0, force_exact, skip_last_out);
+        chunk_ok = d.run_layers(sl.tokens.data() + chunk_pos0, chunk_len, chunk_pos0, nullptr,
+                                nullptr, nullptr, 0, force_exact, skip_last_out, is_cancelled);
     }
 
     d.ridge.filling = false;
+    if (!chunk_ok) {
+        // Mid-chunk cancel: leave sl.prefilled_len / sl.seq_len / sliding_pool at chunk_pos0 so
+        // previously completed chunks stay intact for CoW Radix commit while this chunk is discarded.
+        if (cancelled_out != nullptr) { *cancelled_out = true; }
+        return false;
+    }
     if (d.ridge.capturing && chunk_len > 16) { d.ridge.cap_rows += chunk_len; }
 
     // Copy updated sliding window back into slot's compact sliding ring

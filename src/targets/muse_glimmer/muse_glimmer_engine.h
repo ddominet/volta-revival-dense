@@ -112,6 +112,7 @@ struct CachedPrefillResult {
     std::int32_t next_token = -1;
     int cached_tokens       = 0;
     int prefilled_tokens    = 0;
+    bool cancelled          = false;
     double restore_ms       = 0.0;
     double prefill_ms       = 0.0;
     double total_ms         = 0.0;
@@ -231,15 +232,19 @@ public:
     const std::string& chat_template() const noexcept;
 
     // Prefills `tokens` starting at `start_pos` (chunked by prefill_chunk).
-    // Returns greedy argmax next token ID from the final position.
+    // Returns greedy argmax next token ID from the final position, or -1 if `is_cancelled` trips
+    // at a chunk boundary (setting `*prefilled_out` to the completed token count when non-null).
     std::int32_t prefill(const std::vector<std::int32_t>& tokens, int start_pos = 0,
-                         StepTiming* timing = nullptr);
+                         StepTiming* timing = nullptr,
+                         const std::function<bool()>& is_cancelled = {},
+                         int* prefilled_out                        = nullptr);
 
     // Breakthrough Persistent Multi-Slot In-VRAM Prefix KV Cache!
     // Matches longest exact prefix across live KV state and all VRAM prefix checkpoints, restores
     // KV + DFlash2 rings in <0.5 ms over HBM2 (0 bytes host RAM), and ONLY prefills the new delta!
     CachedPrefillResult prefill_cached(const std::vector<std::int32_t>& tokens,
-                                       bool auto_checkpoint = true, StepTiming* timing = nullptr);
+                                       bool auto_checkpoint = true, StepTiming* timing = nullptr,
+                                       const std::function<bool()>& is_cancelled = {});
 
     // Multimodal Vision + Prefix KV Cached Prefill: encodes images via the 50-layer Volta Vision
     // Tower (skipping Vision completely when all image tokens are already cached in VRAM!) and
@@ -247,7 +252,8 @@ public:
     VisionPrefillResult prefill_multimodal_cached(const std::vector<std::int32_t>& tokens,
                                                   const std::vector<VisionImageInput>& images,
                                                   bool auto_checkpoint = true,
-                                                  StepTiming* timing   = nullptr);
+                                                  StepTiming* timing   = nullptr,
+                                                  const std::function<bool()>& is_cancelled = {});
 
     // Returns true if the 50-layer Muse-Glimmer Vision Tower was loaded from the artifact.
     bool has_vision() const noexcept;
@@ -344,9 +350,13 @@ public:
     // Prefills up to `max_chunk_tokens` of `slot_id`'s remaining uncached prompt.
     // If an uncached image is needed for the next chunk, encodes ONE image into host RAM (setting
     // `*vision_ms_out` when non-null) and returns false so other sessions can decode in between.
+    // If `is_cancelled` trips before or mid-chunk (every 13 layers on chunks > 4096 tokens),
+    // leaves previously completed chunks intact, sets `*cancelled_out = true`, and returns false.
     // Returns true once the slot's full prompt is prefilled (setting `next_token_out` to greedy argmax).
     bool batch_prefill_chunk(int slot_id, int max_chunk_tokens, std::int32_t& next_token_out,
-                             bool commit_prompt_prefix = true, double* vision_ms_out = nullptr);
+                             bool commit_prompt_prefix = true, double* vision_ms_out = nullptr,
+                             const std::function<bool()>& is_cancelled = {},
+                             bool* cancelled_out                       = nullptr);
 
     // Returns FP32 softcapped logits [202048] for the last prefilled token of `slot_id`.
     std::vector<float> batch_slot_last_logits(int slot_id);

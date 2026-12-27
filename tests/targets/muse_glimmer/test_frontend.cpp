@@ -62,10 +62,12 @@ int fail(const std::string& msg) {
 
 std::vector<GeneratedToolCall> decode_turn(const MuseGlimmerFrontend& fe,
                                            std::string_view raw_assistant_turn,
-                                           ToolStringParamMap string_params = {}) {
+                                           ToolStringParamMap string_params = {},
+                                           DeclaredToolSet declared_tools   = {}) {
     const auto toks = fe.encode(raw_assistant_turn, /*parse_special_tokens=*/true);
     MuseStreamDecoder dec(fe, /*raw_output=*/false, /*starts_in_content=*/false,
-                          std::move(string_params));
+                          std::move(string_params), /*enable_content_tool_capture=*/false,
+                          std::move(declared_tools));
     std::vector<OutputDelta> deltas;
     for (TokenId tok : toks) {
         if (dec.push_token(tok, deltas)) { break; }
@@ -424,6 +426,201 @@ int main() {
             "<|start|>assistant to=lookup_records<|message|>lookup_records(query=\"hi\", limit=10)");
         if (!cut_py.empty()) {
             return fail("Truncated Python-call without EOT should not be emitted");
+        }
+    }
+
+    // 11. Repeated/hallucinated tool namespace normalization (`read.read` -> `read`, `shell.shell` -> `shell`).
+    {
+        PromptInput input;
+        input.options.enable_thinking = true;
+        input.options.tool_jsons.push_back(
+            R"({"type":"function","function":{"name":"read","description":"Read file","parameters":{"type":"object","properties":{"path":{"type":"string"},"line":{"type":"string"}}}}})");
+        input.options.tool_jsons.push_back(
+            R"({"type":"function","function":{"name":"shell","description":"Run command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}})");
+        input.options.tool_jsons.push_back(
+            R"({"type":"function","function":{"name":"get_time","description":"Current time","parameters":{}}})");
+        input.options.tool_jsons.push_back(
+            R"({"type":"namespace","name":"fs","description":"Filesystem","tools":[{"type":"function","function":{"name":"stat","description":"Stat file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]})");
+        ChatMessage user;
+        user.role = ChatRole::User;
+        user.parts.push_back(MessagePart{MessagePartKind::Text, "Inspect files", {}});
+        input.messages.push_back(std::move(user));
+
+        const auto prepared = fe.prepare(input);
+        const auto& sp      = prepared.string_params_by_tool;
+        const auto& dt      = prepared.declared_tools;
+
+        if (!dt.count("read") || !dt.count("shell") || !dt.count("get_time") ||
+            !dt.count("fs.stat")) {
+            return fail("MusePreparedPrompt::declared_tools missing expected tool names");
+        }
+
+        // ATEM invoke with repeated namespace (`read.read`) normalizes to `read` AND preserves
+        // schema-aware string typing ("42" stays string, not number).
+        {
+            const auto calls = decode_turn(
+                fe,
+                "<|start|>assistant to=read.read<|message|>"
+                "<atem:function_calls>\n"
+                "<atem:invoke name=\"read.read\">\n"
+                "<atem:parameter name=\"path\">src/main.cpp</atem:parameter>\n"
+                "<atem:parameter name=\"line\">42</atem:parameter>\n"
+                "</atem:invoke>\n"
+                "</atem:function_calls><|eot|>",
+                sp, dt);
+            if (calls.size() != 1 || calls[0].name != "read") {
+                return fail("ATEM read.read did not normalize to read");
+            }
+            const Json args = Json::parse(calls[0].arguments_json);
+            if (!args["line"].is_string() || args["line"] != "42") {
+                return fail("Schema-aware string param failed after read.read normalization: " +
+                            calls[0].arguments_json);
+            }
+        }
+
+        // Parameterless declared tool (`get_time.get_time` -> `get_time`) works even without
+        // an entry in string_params_by_tool.
+        {
+            const auto calls = decode_turn(
+                fe,
+                "<|start|>assistant to=get_time.get_time<|message|>"
+                "<atem:function_calls>\n"
+                "<atem:invoke name=\"get_time.get_time\"></atem:invoke>\n"
+                "</atem:function_calls><|eot|>",
+                sp, dt);
+            if (calls.size() != 1 || calls[0].name != "get_time") {
+                return fail("Parameterless get_time.get_time did not normalize to get_time");
+            }
+        }
+
+        // Bare parameters, plain JSON, wrapped JSON, and Python-call all normalize `shell.shell` / `read.read`.
+        {
+            const auto bare = decode_turn(
+                fe,
+                "<|start|>assistant to=shell.shell<|message|>"
+                "<atem:parameter name=\"cmd\">ls -la</atem:parameter><|eot|>",
+                sp, dt);
+            if (bare.size() != 1 || bare[0].name != "shell") {
+                return fail("Bare-parameter shell.shell did not normalize to shell");
+            }
+
+            const auto plain_json = decode_turn(
+                fe, R"(<|start|>assistant to=shell.shell<|message|>{"cmd":"pwd"}<|eot|>)", sp, dt);
+            if (plain_json.size() != 1 || plain_json[0].name != "shell") {
+                return fail("Plain JSON shell.shell did not normalize to shell");
+            }
+
+            const auto wrapped_json = decode_turn(
+                fe,
+                R"(<|start|>assistant to=read<|message|>{"name":"read.read","parameters":{"path":"a.txt"}}<|eot|>)",
+                sp, dt);
+            if (wrapped_json.size() != 1 || wrapped_json[0].name != "read" ||
+                Json::parse(wrapped_json[0].arguments_json)["path"] != "a.txt") {
+                return fail("Wrapped JSON read.read did not unwrap and normalize to read");
+            }
+
+            const auto py_call = decode_turn(
+                fe,
+                "<|start|>assistant to=tool<|message|>shell.shell(cmd=\"git status\")<|eot|>",
+                sp, dt);
+            if (py_call.size() != 1 || py_call[0].name != "shell") {
+                return fail("Python-call shell.shell did not normalize to shell");
+            }
+        }
+
+        // Content-channel ATEM capture normalizes `read.read` -> `read`.
+        {
+            const std::string raw =
+                "<|start|>assistant to=user<|message|>Checking file.\n"
+                "<atem:function_calls>\n"
+                "<atem:invoke name=\"read.read\">\n"
+                "<atem:parameter name=\"path\">README.md</atem:parameter>\n"
+                "</atem:invoke>\n"
+                "</atem:function_calls><|eot|>";
+            MuseStreamDecoder dec(fe, false, false, sp, /*enable_content_tool_capture=*/true, dt);
+            std::vector<OutputDelta> deltas;
+            for (TokenId t : fe.encode(raw, true)) {
+                if (dec.push_token(t, deltas)) { break; }
+            }
+            dec.finish(deltas);
+            if (dec.tool_calls().size() != 1 || dec.tool_calls()[0].name != "read") {
+                return fail("Content-channel ATEM read.read did not normalize to read");
+            }
+        }
+
+        // Legitimate namespaced tool (`fs.stat`) is preserved, `functions.fs.stat` strips prefix,
+        // and undeclared `unknown.tool` is left intact.
+        {
+            const auto ns_exact = decode_turn(
+                fe,
+                "<|start|>assistant to=fs.stat<|message|>"
+                "<atem:function_calls><atem:invoke name=\"fs.stat\">"
+                "<atem:parameter name=\"path\">/</atem:parameter>"
+                "</atem:invoke></atem:function_calls><|eot|>",
+                sp, dt);
+            if (ns_exact.size() != 1 || ns_exact[0].name != "fs.stat") {
+                return fail("Declared namespaced tool fs.stat was unexpectedly altered");
+            }
+
+            const auto ns_prefixed = decode_turn(
+                fe,
+                "<|start|>assistant to=functions.fs.stat<|message|>"
+                "<atem:function_calls><atem:invoke name=\"functions.fs.stat\">"
+                "<atem:parameter name=\"path\">/</atem:parameter>"
+                "</atem:invoke></atem:function_calls><|eot|>",
+                sp, dt);
+            if (ns_prefixed.size() != 1 || ns_prefixed[0].name != "fs.stat") {
+                return fail("functions.fs.stat did not resolve to declared fs.stat");
+            }
+
+            // Repeated namespace on a legitimately namespaced tool (`fs.fs.stat` -> `fs.stat`)
+            // and whitespace-padded attribute (`" read.read "` -> `read`).
+            const auto ns_repeated = decode_turn(
+                fe,
+                "<|start|>assistant to=fs.fs.stat<|message|>"
+                "<atem:function_calls><atem:invoke name=\"fs.fs.stat\">"
+                "<atem:parameter name=\"path\">/tmp</atem:parameter>"
+                "</atem:invoke></atem:function_calls><|eot|>",
+                sp, dt);
+            if (ns_repeated.size() != 1 || ns_repeated[0].name != "fs.stat") {
+                return fail("fs.fs.stat did not resolve to declared fs.stat");
+            }
+
+            const auto ws_padded = decode_turn(
+                fe,
+                "<|start|>assistant to=read.read<|message|>"
+                "<atem:function_calls><atem:invoke name=\" read.read \">"
+                "<atem:parameter name=\"path\">a.txt</atem:parameter>"
+                "</atem:invoke></atem:function_calls><|eot|>",
+                sp, dt);
+            if (ws_padded.size() != 1 || ws_padded[0].name != "read") {
+                return fail("Whitespace-padded read.read did not resolve to read");
+            }
+
+            // Longest matching declared suffix wins when both `fs.stat` and `stat` exist.
+            DeclaredToolSet both_dt = dt;
+            both_dt.insert("stat");
+            const auto longest_suffix = decode_turn(
+                fe,
+                "<|start|>assistant to=tool.fs.stat<|message|>"
+                "<atem:function_calls><atem:invoke name=\"tool.fs.stat\">"
+                "<atem:parameter name=\"path\">/</atem:parameter>"
+                "</atem:invoke></atem:function_calls><|eot|>",
+                sp, both_dt);
+            if (longest_suffix.size() != 1 || longest_suffix[0].name != "fs.stat") {
+                return fail("tool.fs.stat should prefer longest declared suffix fs.stat over stat");
+            }
+
+            const auto undeclared = decode_turn(
+                fe,
+                "<|start|>assistant to=other.missing<|message|>"
+                "<atem:function_calls><atem:invoke name=\"other.missing\">"
+                "<atem:parameter name=\"x\">1</atem:parameter>"
+                "</atem:invoke></atem:function_calls><|eot|>",
+                sp, dt);
+            if (undeclared.size() != 1 || undeclared[0].name != "other.missing") {
+                return fail("Undeclared dotted tool name should not be altered");
+            }
         }
     }
 

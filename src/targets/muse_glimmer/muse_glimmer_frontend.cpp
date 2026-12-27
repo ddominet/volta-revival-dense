@@ -493,7 +493,8 @@ void collect_string_params(const std::string& fn_name, const OrderedJson& params
 
 std::string render_tool_defs(const std::vector<std::string>& tool_jsons,
                              std::vector<std::string>& tool_names_out,
-                             ToolStringParamMap& string_params_out) {
+                             ToolStringParamMap& string_params_out,
+                             DeclaredToolSet& declared_tools_out) {
     // Matches Meta's official Muse-Glimmer-1.5-30B chat_template.jinja word for word.
     std::string out =
         "In this environment you have access to a set of tools you can use to answer the user's "
@@ -524,6 +525,7 @@ std::string render_tool_defs(const std::vector<std::string>& tool_jsons,
             (fn.contains("parameters") && fn["parameters"].is_object()) ? fn["parameters"]
                                                                         : OrderedJson::object();
         collect_string_params(name, params, string_params_out);
+        if (!name.empty()) { declared_tools_out.insert(name); }
         std::string p_str;
         if (params.is_object() && params.empty()) {
             p_str = "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}";
@@ -1028,8 +1030,8 @@ MusePreparedPrompt MuseGlimmerFrontend::prepare(const PromptInput& input) const 
     std::vector<std::string> tool_names;
     out.has_tools = !input.options.tool_jsons.empty();
     if (!input.options.tool_jsons.empty()) {
-        sys_parts.push_back(
-            render_tool_defs(input.options.tool_jsons, tool_names, out.string_params_by_tool));
+        sys_parts.push_back(render_tool_defs(input.options.tool_jsons, tool_names,
+                                             out.string_params_by_tool, out.declared_tools));
     }
 
     std::string lower_inst = instructions;
@@ -1180,6 +1182,33 @@ ModelSamplingDefaults MuseGlimmerFrontend::sampling_defaults() noexcept {
     return ModelSamplingDefaults{.thinking = preset, .non_thinking = preset};
 }
 
+// Normalize a called tool name against the declared tool set.
+// Trims surrounding whitespace, preserves exact matches (including legitimately dotted namespaced
+// tools like `fs.stat`), and otherwise scans dot-separated suffixes left-to-right so the longest
+// matching declared tool wins (e.g. `read.read` -> `read`, `functions.fs.stat` -> `fs.stat`,
+// `fs.fs.stat` -> `fs.stat`). When `declared_tools` is empty, preserves legacy `functions.` strip.
+std::string normalize_tool_name(std::string name, const DeclaredToolSet& declared_tools) {
+    const auto b = name.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) { return {}; }
+    const auto e = name.find_last_not_of(" \t\r\n");
+    if (b > 0 || e + 1 < name.size()) { name = name.substr(b, e - b + 1); }
+
+    if (declared_tools.empty()) {
+        if (name.rfind("functions.", 0) == 0) { return name.substr(10); }
+        return name;
+    }
+    if (declared_tools.count(name) > 0) { return name; }
+    for (std::size_t dot = name.find('.'); dot != std::string::npos;
+         dot             = name.find('.', dot + 1)) {
+        if (dot + 1 < name.size()) {
+            std::string suffix = name.substr(dot + 1);
+            if (declared_tools.count(suffix) > 0) { return suffix; }
+        }
+    }
+    if (name.rfind("functions.", 0) == 0) { return name.substr(10); }
+    return name;
+}
+
 // ---------------------------------------------------------------------------
 // Streaming Channel & ATEM Tool-Call Decoder
 // ---------------------------------------------------------------------------
@@ -1187,7 +1216,8 @@ ModelSamplingDefaults MuseGlimmerFrontend::sampling_defaults() noexcept {
 // Handles single/double-quoted strings with backslash escapes, nested brackets, trailing commas,
 // Python True/False/None literals, and schema-aware string parameters.
 bool parse_python_call(std::string_view body, const std::string& recipient,
-                       const ToolStringParamMap& string_params, std::string& py_name_out,
+                       const ToolStringParamMap& string_params,
+                       const DeclaredToolSet& declared_tools, std::string& py_name_out,
                        OrderedJson& args_out) {
     auto trim_sv = [](std::string_view sv) -> std::string_view {
         std::size_t b = 0;
@@ -1205,8 +1235,7 @@ bool parse_python_call(std::string_view body, const std::string& recipient,
     if (!((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_')) { return false; }
     ++i;
     while (i < body.size() && (is_ident_char(body[i]) || body[i] == '.')) { ++i; }
-    std::string py_name(body.substr(0, i));
-    if (py_name.rfind("functions.", 0) == 0) { py_name = py_name.substr(10); }
+    std::string py_name = normalize_tool_name(std::string(body.substr(0, i)), declared_tools);
     if (py_name.empty()) { return false; }
 
     while (i < body.size() && is_ascii_space(body[i])) { ++i; }
@@ -1309,10 +1338,12 @@ bool parse_python_call(std::string_view body, const std::string& recipient,
 
 MuseStreamDecoder::MuseStreamDecoder(const MuseGlimmerFrontend& frontend, bool raw_output,
                                      bool starts_in_content, ToolStringParamMap string_params,
-                                     bool enable_content_tool_capture)
+                                     bool enable_content_tool_capture,
+                                     DeclaredToolSet declared_tools)
     : frontend_(frontend), raw_output_(raw_output),
       state_(starts_in_content ? State::InContent : State::ExpectHeader),
       string_params_(std::move(string_params)),
+      declared_tools_(std::move(declared_tools)),
       enable_content_tool_capture_(enable_content_tool_capture) {}
 
 void MuseStreamDecoder::emit_utf8_safe(OutputChannel ch, std::string_view raw_bytes,
@@ -1360,8 +1391,7 @@ void MuseStreamDecoder::parse_atem_buffer(bool message_complete) {
         return;
     }
     const std::size_t calls_before = tool_calls_.size();
-    std::string recipient          = tool_recipient_;
-    if (recipient.rfind("functions.", 0) == 0) { recipient = recipient.substr(10); }
+    std::string recipient          = normalize_tool_name(tool_recipient_, declared_tools_);
 
     // 1. ATEM markup (<atem:invoke ...>, <invoke ...>, <atem:function ...>, <function ...>).
     //    Parsed with plain string searches (O(N), O(1) stack) so multi-megabyte arguments never
@@ -1389,6 +1419,7 @@ void MuseStreamDecoder::parse_atem_buffer(bool message_complete) {
                     tool_diag_.marker_seen = true;
                     std::string fn_name    = extract_name_attr(buf.substr(after, gt - after));
                     if (fn_name.empty() && recipient != "tool") { fn_name = recipient; }
+                    fn_name = normalize_tool_name(std::move(fn_name), declared_tools_);
                     const std::string_view body = buf.substr(gt + 1, close_start - (gt + 1));
                     OrderedJson args_obj        = parse_atem_params(body, fn_name, string_params_);
                     if (!fn_name.empty()) {
@@ -1486,7 +1517,7 @@ void MuseStreamDecoder::parse_atem_buffer(bool message_complete) {
             // Python-style call syntax: `func_name(key=value, ...)` (linear plain-string scan).
             std::string py_name;
             OrderedJson py_args;
-            if (parse_python_call(body, name, string_params_, py_name, py_args)) {
+            if (parse_python_call(body, name, string_params_, declared_tools_, py_name, py_args)) {
                 if (name.empty() || name == "tool") { name = std::move(py_name); }
                 if (!name.empty() && name != "tool") { args = std::move(py_args); }
             }
@@ -1502,8 +1533,8 @@ void MuseStreamDecoder::parse_atem_buffer(bool message_complete) {
                 inner_key = "arguments";
             }
             if (inner_key != nullptr) {
-                std::string wrapped = args["name"].get<std::string>();
-                if (wrapped.rfind("functions.", 0) == 0) { wrapped = wrapped.substr(10); }
+                std::string wrapped =
+                    normalize_tool_name(args["name"].get<std::string>(), declared_tools_);
                 if (!wrapped.empty() && (name.empty() || name == "tool" || wrapped == name)) {
                     if (name.empty() || name == "tool") { name = std::move(wrapped); }
                     args = std::move(args[inner_key]);

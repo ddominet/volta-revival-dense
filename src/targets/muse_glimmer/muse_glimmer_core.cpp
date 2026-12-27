@@ -544,7 +544,8 @@ void MuseGlimmerCore::worker_loop() {
                                               : PrefixReusePath::SharedStablePrefix;
                 s.decoder = std::make_unique<MuseStreamDecoder>(
                     frontend, s.req->resolved.output.raw, s.req->prepared.starts_in_content,
-                    s.req->prepared.string_params_by_tool, s.req->prepared.has_tools);
+                    s.req->prepared.string_params_by_tool, s.req->prepared.has_tools,
+                    s.req->prepared.declared_tools);
                 const auto seed = s.req->resolved.execution.sampling.seed;
                 s.rng.seed(seed != 0 ? seed : (0x9e3779b97f4a7c15ULL ^ static_cast<std::uint64_t>(sid)));
 
@@ -652,9 +653,17 @@ void MuseGlimmerCore::worker_loop() {
                 const int slice = has_decoding ? kSharedSlice : runner.options().prefill_chunk;
                 std::int32_t first_greedy = -1;
                 double step_vis_ms        = 0.0;
+                bool chunk_cancelled      = false;
                 const auto t_chunk0       = Clock::now();
+                const auto is_cancelled   = [&]() { return s.req->cancellation.requested(); };
                 const bool done = runner.batch_prefill_chunk(
-                    s.slot_id, slice, first_greedy, s.allow_cache, &step_vis_ms);
+                    s.slot_id, slice, first_greedy, s.allow_cache, &step_vis_ms, is_cancelled,
+                    &chunk_cancelled);
+                if (chunk_cancelled) {
+                    s.result.finish_reason = FinishReason::Cancelled;
+                    s.finished             = true;
+                    break;
+                }
                 const bool encoded_image = (step_vis_ms > 0.0);
                 if (encoded_image) {
                     s.vision_ms += step_vis_ms;
@@ -682,6 +691,11 @@ void MuseGlimmerCore::worker_loop() {
                         decode_credit_ms + chunk_ms * share_pct / (100.0 - share_pct));
                 }
                 if (done) {
+                    if (s.req->cancellation.requested()) {
+                        s.result.finish_reason = FinishReason::Cancelled;
+                        s.finished             = true;
+                        break;
+                    }
                     const auto now = Clock::now();
                     const double wall_ms =
                         std::chrono::duration<double, std::milli>(now - s.t_pf0).count();
@@ -930,22 +944,37 @@ GenerationResult MuseGlimmerCore::execute_request_single(
     // 1. Prefill using Persistent Multi-Slot In-VRAM Prefix KV Cache (+ 50-layer Volta Vision Tower)!
     const bool allow_cache =
         resolved.execution.allow_prefix_reuse && prepared.allow_prefix_identity;
+    const auto is_cancelled = [&]() { return cancellation.requested(); };
     CachedPrefillResult pf;
     if (!prepared.images.empty()) {
-        VisionPrefillResult vpf =
-            runner.prefill_multimodal_cached(prepared.token_ids, prepared.images, allow_cache);
+        VisionPrefillResult vpf = runner.prefill_multimodal_cached(
+            prepared.token_ids, prepared.images, allow_cache, nullptr, is_cancelled);
         pf                            = vpf;
         result.timings.vision_seconds = vpf.vision_ms / 1000.0;
         result.prompt.has_media       = true;
     } else if (allow_cache) {
-        pf = runner.prefill_cached(prepared.token_ids, /*auto_checkpoint=*/true);
+        pf = runner.prefill_cached(prepared.token_ids, /*auto_checkpoint=*/true, nullptr,
+                                   is_cancelled);
     } else {
         const auto tp0      = Clock::now();
-        pf.next_token       = runner.prefill(prepared.token_ids, 0);
+        int prefilled_n     = 0;
+        pf.next_token       = runner.prefill(prepared.token_ids, 0, nullptr, is_cancelled,
+                                             &prefilled_n);
+        pf.cancelled        = (pf.next_token < 0);
         pf.cached_tokens    = 0;
-        pf.prefilled_tokens = prompt_len;
+        pf.prefilled_tokens = prefilled_n;
         pf.prefill_ms       = std::chrono::duration<double, std::milli>(Clock::now() - tp0).count();
         pf.total_ms         = pf.prefill_ms;
+    }
+
+    if (pf.cancelled || cancellation.requested()) {
+        result.reused_prompt_tokens        = static_cast<std::uint32_t>(pf.cached_tokens);
+        result.timings.prefill_seconds     = pf.total_ms / 1000.0;
+        result.timings.prompt_wall_seconds = pf.total_ms / 1000.0;
+        result.finish_reason               = FinishReason::Cancelled;
+        result.timings.total_seconds =
+            prepare_seconds + std::chrono::duration<double>(Clock::now() - t_req0).count();
+        return result;
     }
 
     result.reused_prompt_tokens = static_cast<std::uint32_t>(pf.cached_tokens);
@@ -999,7 +1028,8 @@ GenerationResult MuseGlimmerCore::execute_request_single(
                          samp.frequency_penalty == 0.0f);
 
     MuseStreamDecoder decoder(frontend, resolved.output.raw, prepared.starts_in_content,
-                              prepared.string_params_by_tool, prepared.has_tools);
+                              prepared.string_params_by_tool, prepared.has_tools,
+                              prepared.declared_tools);
     std::vector<OutputDelta> deltas;
     std::unordered_map<TokenId, int> token_counts;
     std::mt19937_64 rng(samp.seed != 0 ? samp.seed : 0x9e3779b97f4a7c15ULL);

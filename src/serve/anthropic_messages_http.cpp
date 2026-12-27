@@ -132,13 +132,15 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
     }
 
     try {
-        auto stream  = std::make_shared<HttpGenerationStream>(std::move(prepared));
-        auto encoder = std::make_shared<AnthropicMessagesStream>(identity, input_tokens);
+        const auto is_closed = req.is_connection_closed;
+        auto stream          = std::make_shared<HttpGenerationStream>(std::move(prepared));
+        auto encoder         = std::make_shared<AnthropicMessagesStream>(identity, input_tokens);
 
         prepare_sse_response(res);
         res.set_chunked_content_provider(
             "text/event-stream",
-            [this, stream, encoder, lifecycle](std::size_t, httplib::DataSink& sink) -> bool {
+            [this, stream, encoder, lifecycle, is_closed](std::size_t,
+                                                          httplib::DataSink& sink) -> bool {
                 if (stream->started.exchange(true, std::memory_order_acq_rel)) {
                     sink.done();
                     return true;
@@ -177,7 +179,13 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                     };
                     output.is_cancelled = [&] { return transport.poll(); };
 
-                    outcome = service_->run(stream->prepared, &output);
+                    outcome = service_->run(stream->prepared, &output, [is_closed, &stream] {
+                        if (is_closed && is_closed()) {
+                            stream->cancelled.store(true, std::memory_order_release);
+                            return true;
+                        }
+                        return false;
+                    });
                 } catch (const ClientDisconnected&) {
                     lifecycle->failure(
                         make_client_disconnected_failure(RequestFailurePhase::Transport));

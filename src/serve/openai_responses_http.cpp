@@ -370,10 +370,12 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         stream->encoder         = std::make_unique<OpenAIResponsesEventStream>(
             id, created, std::move(request), runtime_values(stream->prepared));
 
+        const auto is_closed = req.is_connection_closed;
         prepare_sse_response(res);
         res.set_chunked_content_provider(
             "text/event-stream",
-            [this, stream, id, lifecycle](std::size_t, httplib::DataSink& sink) -> bool {
+            [this, stream, id, lifecycle, is_closed](std::size_t,
+                                                     httplib::DataSink& sink) -> bool {
                 if (stream->started.exchange(true, std::memory_order_acq_rel)) {
                     sink.done();
                     return true;
@@ -420,7 +422,13 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
                     };
                     output.is_cancelled = [&] { return transport.poll(); };
 
-                    outcome = service_->run(stream->prepared, &output);
+                    outcome = service_->run(stream->prepared, &output, [is_closed, &stream] {
+                        if (is_closed && is_closed()) {
+                            stream->cancelled.store(true, std::memory_order_release);
+                            return true;
+                        }
+                        return false;
+                    });
                 } catch (const ClientDisconnected&) {
                     lifecycle->failure(
                         make_client_disconnected_failure(RequestFailurePhase::Transport));

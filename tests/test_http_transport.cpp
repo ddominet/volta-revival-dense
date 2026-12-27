@@ -4,6 +4,7 @@
 #include <chrono>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(__linux__)
@@ -203,6 +204,148 @@ int test_inherited_socket_liveness() {
         "accepted HTTP socket did not inherit TCP_USER_TIMEOUT");
     return failures;
 }
+
+int test_streaming_rst_cancels_chunked_provider() {
+    int failures = 0;
+    httplib::Server server;
+    std::atomic<bool> in_prefill{false};
+    std::atomic<int> chunks_run{0};
+    std::atomic<bool> detected_cancel{false};
+    std::atomic<bool> stream_cancelled{false};
+
+    server.Post("/stream", [&](const httplib::Request& req, httplib::Response& res) {
+        const auto is_closed = req.is_connection_closed;
+        ninfer::serve::prepare_sse_response(res);
+        res.set_chunked_content_provider(
+            "text/event-stream",
+            [&, is_closed](std::size_t, httplib::DataSink& sink) -> bool {
+                SseTransport transport(sink, stream_cancelled);
+                try {
+                    transport.write("data: {\"ok\":true}\n\n");
+                } catch (const ClientDisconnected&) { return false; }
+
+                in_prefill.store(true, std::memory_order_release);
+                for (int chunk = 0; chunk < 20; ++chunk) {
+                    const bool closed = (is_closed && is_closed());
+                    if (closed) {
+                        stream_cancelled.store(true, std::memory_order_release);
+                        detected_cancel.store(true, std::memory_order_release);
+                        return false;
+                    }
+                    if (transport.poll()) {
+                        detected_cancel.store(true, std::memory_order_release);
+                        return false;
+                    }
+                    chunks_run.fetch_add(1, std::memory_order_acq_rel);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+                sink.done();
+                return true;
+            },
+            [&](bool) { stream_cancelled.store(true, std::memory_order_release); });
+    });
+
+    const int port = server.bind_to_any_port("127.0.0.1");
+    if (port <= 0) { return check(false, "failed to bind test HTTP server"); }
+    std::thread srv_thread([&] { server.listen_after_bind(); });
+    for (int i = 0; i < 100 && !server.is_running(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    {
+        Socket client(::socket(AF_INET, SOCK_STREAM, 0));
+        if (client.get() < 0) {
+            server.stop();
+            srv_thread.join();
+            return check(false, "failed to create client socket for streaming RST test");
+        }
+        linger lg{};
+        lg.l_onoff  = 1;
+        lg.l_linger = 0;
+        (void)::setsockopt(client.get(), SOL_SOCKET, SO_LINGER, &lg, sizeof(lg));
+
+        sockaddr_in addr{};
+        addr.sin_family      = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port        = htons(static_cast<uint16_t>(port));
+        if (::connect(client.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+            server.stop();
+            srv_thread.join();
+            return check(false, "failed to connect to test HTTP server");
+        }
+        const std::string req_str =
+            "POST /stream HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n"
+            "Connection: close\r\n\r\n{}";
+        (void)::send(client.get(), req_str.data(), req_str.size(), 0);
+
+        for (int i = 0; i < 200 && !in_prefill.load(std::memory_order_acquire); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        // Close with SO_LINGER(1, 0) -> TCP RST mid-prefill.
+    }
+
+    for (int i = 0; i < 100 && !detected_cancel.load(std::memory_order_acquire); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    server.stop();
+    srv_thread.join();
+
+    failures += check(in_prefill.load(std::memory_order_acquire),
+                      "streaming RST test never reached simulated prefill loop");
+    failures += check(detected_cancel.load(std::memory_order_acquire) &&
+                          stream_cancelled.load(std::memory_order_acquire),
+                      "streaming chunked provider did not detect client TCP RST");
+    failures += check(chunks_run.load(std::memory_order_acquire) < 10,
+                      "streaming chunked provider kept prefilling after client TCP RST");
+
+    // Verify a connected streaming client completes all chunks without false-positive cancellation.
+    {
+        httplib::Server ok_server;
+        std::atomic<int> ok_chunks{0};
+        std::atomic<bool> ok_cancelled{false};
+        ok_server.Post("/stream", [&](const httplib::Request& req, httplib::Response& res) {
+            const auto is_closed = req.is_connection_closed;
+            ninfer::serve::prepare_sse_response(res);
+            res.set_chunked_content_provider(
+                "text/event-stream",
+                [&, is_closed](std::size_t, httplib::DataSink& sink) -> bool {
+                    SseTransport transport(sink, ok_cancelled);
+                    try {
+                        transport.write("data: {\"ok\":true}\n\n");
+                    } catch (const ClientDisconnected&) { return false; }
+                    for (int c = 0; c < 4; ++c) {
+                        if ((is_closed && is_closed()) || transport.poll()) {
+                            ok_cancelled.store(true, std::memory_order_release);
+                            return false;
+                        }
+                        ok_chunks.fetch_add(1, std::memory_order_acq_rel);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    try {
+                        transport.write("data: [DONE]\n\n");
+                    } catch (const ClientDisconnected&) { return false; }
+                    sink.done();
+                    return true;
+                },
+                [&](bool) { ok_cancelled.store(true, std::memory_order_release); });
+        });
+        const int ok_port = ok_server.bind_to_any_port("127.0.0.1");
+        if (ok_port <= 0) { return check(false, "failed to bind healthy streaming test server"); }
+        std::thread ok_thread([&] { ok_server.listen_after_bind(); });
+        for (int i = 0; i < 100 && !ok_server.is_running(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        httplib::Client cli("127.0.0.1", ok_port);
+        const auto resp = cli.Post("/stream", "{}", "application/json");
+        ok_server.stop();
+        ok_thread.join();
+        failures += check(resp && resp->status == 200 &&
+                              resp->body.find("[DONE]") != std::string::npos &&
+                              ok_chunks.load(std::memory_order_acquire) == 4,
+                          "healthy streaming client was falsely cancelled or truncated");
+    }
+    return failures;
+}
 #endif
 
 } // namespace
@@ -212,6 +355,7 @@ int main() {
         test_sse_transport() + test_sse_response_headers() + test_prompt_json_member_order();
 #if defined(__linux__)
     failures += test_inherited_socket_liveness();
+    failures += test_streaming_rst_cancels_chunked_provider();
 #endif
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;

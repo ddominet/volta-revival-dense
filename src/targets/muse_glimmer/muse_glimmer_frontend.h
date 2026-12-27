@@ -63,6 +63,7 @@ private:
 };
 
 using ToolStringParamMap = std::unordered_map<std::string, std::unordered_set<std::string>>;
+using DeclaredToolSet    = std::unordered_set<std::string>;
 
 struct MusePreparedPrompt {
     std::vector<TokenId> token_ids;
@@ -72,6 +73,8 @@ struct MusePreparedPrompt {
     bool has_tools             = false;
     // Tool name -> parameter names declared as `"type": "string"` in the tool's JSONSchema.
     ToolStringParamMap string_params_by_tool;
+    // Exact declared function names from tool definitions (used to strip hallucinated namespaces).
+    DeclaredToolSet declared_tools;
 };
 
 class MuseGlimmerFrontend {
@@ -117,7 +120,8 @@ class MuseStreamDecoder {
 public:
     MuseStreamDecoder(const MuseGlimmerFrontend& frontend, bool raw_output,
                       bool starts_in_content, ToolStringParamMap string_params = {},
-                      bool enable_content_tool_capture = false);
+                      bool enable_content_tool_capture = false,
+                      DeclaredToolSet declared_tools = {});
 
     // Feeds one generated token. Appends any newly ready streaming deltas to `deltas_out`.
     // Returns true if a model EOS/EOT stop token was reached.
@@ -154,6 +158,7 @@ private:
     bool raw_output_ = false;
     State state_     = State::ExpectHeader;
     ToolStringParamMap string_params_;
+    DeclaredToolSet declared_tools_;
     bool enable_content_tool_capture_ = false;
     std::string header_buf_;
     std::string pending_utf8_;
